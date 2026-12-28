@@ -33,6 +33,7 @@ import com.kaeni.assistant.actions.PhoneAction
 import com.kaeni.assistant.actions.PhoneActionExecutor
 import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.AiResult
+import com.kaeni.assistant.ai.LocalReplies
 import com.kaeni.assistant.ai.TtsAudioResult
 import com.kaeni.assistant.data.KaeniStateHolder
 import com.kaeni.assistant.data.SettingsRepository
@@ -55,7 +56,9 @@ import java.util.UUID
 /**
  * Foreground Service keeping Kaeni alive even while the phone is locked:
  * - Android SpeechRecognizer (ar-EG) for command listening & optional wake word
- * - Natural Egyptian Arabic voice via Gemini 3.8 TTS (MediaPlayer WAV) with Android TTS fallback
+ *   (on-device/Google speech service — never burns any API key)
+ * - Zero-cost by default: local replies first, device TextToSpeech for voice,
+ *   free-tier brains rotating on limit. Gemini TTS is opt-in from Settings.
  * - Partial WakeLock while wake word is enabled + gentle screen wake over lock screen on call
  */
 class KaeniService : Service(), TextToSpeech.OnInitListener {
@@ -919,9 +922,31 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 isWakeListening = false
             )
         }
+        val settings = settingsRepo.settings.value
+
+        // Zero-cost first: time/date/greeting/joke/timer/alarm are answered
+        // on-device instantly, without touching any API quota.
+        val local = LocalReplies.tryLocalReply(userText)
+        if (local != null) {
+            conversationHistory.addLast(ChatMessage("user", userText))
+            conversationHistory.addLast(ChatMessage("assistant", local.reply))
+            while (conversationHistory.size > MAX_HISTORY_MESSAGES) {
+                conversationHistory.removeFirst()
+            }
+            KaeniStateHolder.update { it.copy(lastReplyText = local.reply) }
+            speak(local.reply)
+            val localAction = local.action
+            if (localAction != null && settings.phoneActionsEnabled) {
+                mainHandler.postDelayed({
+                    if (isDestroyed) return@postDelayed
+                    executePendingAction(localAction)
+                }, 1100L)
+            }
+            return
+        }
+
         setState(RobotState.THINKING, "بيفكر")
 
-        val settings = settingsRepo.settings.value
         val historySnapshot = conversationHistory.toList()
 
         activeAiJob?.cancel()
@@ -981,7 +1006,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_SYNC_SETTINGS = "com.kaeni.assistant.action.SYNC_SETTINGS"
 
         private const val NOTIFICATION_ID = 1001
-        private const val MAX_HISTORY_MESSAGES = 8
+        private const val MAX_HISTORY_MESSAGES = 6
         private const val CONVERSATION_RESET_MS = 3 * 60 * 1000L
 
         fun sendAction(context: Context, action: String) {

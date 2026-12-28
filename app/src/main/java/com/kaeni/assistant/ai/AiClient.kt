@@ -41,10 +41,64 @@ object AiClient {
     private const val CONNECT_TIMEOUT_MS = 12_000
     private const val READ_TIMEOUT_MS = 28_000
 
+    // Zero-cost tuning: short spoken replies, short sent history.
+    private const val MAX_OUTPUT_TOKENS = 256
+    private const val MAX_HISTORY_SENT = 6
+
     fun sanitizeApiKey(raw: String): String {
         return raw
             .replace(Regex("[\\u200B-\\u200D\\uFEFF\\s\"']+"), "")
             .trim()
+    }
+
+    /** One brain to try: the primary provider, then free fallbacks. */
+    private data class BrainTarget(
+        val name: String,
+        val provider: AiProvider,
+        val apiKey: String,
+        val modelName: String,
+        val baseUrl: String
+    )
+
+    /**
+     * Builds the failover chain: primary provider first, then Groq, then
+     * OpenRouter (only those with a key entered, duplicates removed).
+     * All three have free tiers, so rotating between them keeps Kaeni
+     * answering at zero cost when one key hits its daily/minute limit.
+     */
+    private fun brainChain(settings: KaeniSettings): List<BrainTarget> {
+        val targets = mutableListOf<BrainTarget>()
+        val primaryKey = sanitizeApiKey(settings.apiKey)
+        if (primaryKey.isNotEmpty()) {
+            targets += BrainTarget(
+                name = settings.provider.displayName,
+                provider = settings.provider,
+                apiKey = primaryKey,
+                modelName = settings.modelName,
+                baseUrl = settings.baseUrl
+            )
+        }
+        val groqKey = sanitizeApiKey(settings.groqApiKey)
+        if (groqKey.isNotEmpty()) {
+            targets += BrainTarget(
+                name = "Groq",
+                provider = AiProvider.OPENAI_COMPATIBLE,
+                apiKey = groqKey,
+                modelName = settings.groqModel.ifBlank { KaeniSettings.DEFAULT_GROQ_MODEL },
+                baseUrl = KaeniSettings.GROQ_BASE_URL
+            )
+        }
+        val openRouterKey = sanitizeApiKey(settings.openRouterApiKey)
+        if (openRouterKey.isNotEmpty()) {
+            targets += BrainTarget(
+                name = "OpenRouter",
+                provider = AiProvider.OPENAI_COMPATIBLE,
+                apiKey = openRouterKey,
+                modelName = settings.openRouterModel.ifBlank { KaeniSettings.DEFAULT_OPENROUTER_MODEL },
+                baseUrl = KaeniSettings.OPENROUTER_BASE_URL
+            )
+        }
+        return targets.distinctBy { it.baseUrl.trimEnd('/') + "|" + it.apiKey }
     }
 
     suspend fun ask(
@@ -52,37 +106,51 @@ object AiClient {
         history: List<ChatMessage>,
         userPrompt: String
     ): AiResult = withContext(Dispatchers.IO) {
-        val key = sanitizeApiKey(settings.apiKey)
-        if (key.isEmpty()) {
+        val chain = brainChain(settings)
+        if (chain.isEmpty()) {
             return@withContext AiResult.Error(
-                "لسه مفيش مفتاح API. افتح الإعدادات وحط المفتاح عشان أقدر أرد عليك."
+                "لسه مفيش مفتاح API. افتح الإعدادات وحط مفتاح مجاني عشان أقدر أرد عليك."
             )
         }
 
-        try {
-            val raw = when (settings.provider) {
-                AiProvider.GEMINI -> callGemini(settings, key, history, userPrompt)
-                AiProvider.OPENAI_COMPATIBLE -> callOpenAiCompatible(settings, key, history, userPrompt)
-            }
-            val (textWithoutTag, parsedAction) = PhoneActionExecutor.parseFromReply(raw)
-            val cleaned = cleanForSpeech(textWithoutTag)
-            if (cleaned.isBlank() && parsedAction == null) {
-                AiResult.Error("وصلني رد فاضي من النموذج، جرب نموذج تاني أو أعد المحاولة.")
-            } else {
+        // Short context = fewer tokens burned on every single request.
+        val recentHistory = history.takeLast(MAX_HISTORY_SENT)
+
+        var lastError: AiResult.Error? = null
+        for (target in chain) {
+            try {
+                val raw = when (target.provider) {
+                    AiProvider.GEMINI -> callGemini(settings, target, recentHistory, userPrompt)
+                    AiProvider.OPENAI_COMPATIBLE -> callOpenAiCompatible(settings, target, recentHistory, userPrompt)
+                }
+                val (textWithoutTag, parsedAction) = PhoneActionExecutor.parseFromReply(raw)
+                val cleaned = cleanForSpeech(textWithoutTag)
+                if (cleaned.isBlank() && parsedAction == null) {
+                    // Empty reply: treat like a limit hit and try the next brain.
+                    lastError = AiResult.Error("وصلني رد فاضي من النموذج، جرب نموذج تاني أو أعد المحاولة.")
+                    continue
+                }
                 val spoken = cleaned.ifBlank { "حاضر يا صاحبي، بنفذ لك." }
-                AiResult.Success(spoken, if (settings.phoneActionsEnabled) parsedAction else null)
+                return@withContext AiResult.Success(
+                    spoken,
+                    if (settings.phoneActionsEnabled) parsedAction else null
+                )
+            } catch (_: UnknownHostException) {
+                // No internet at all: rotating providers won't help.
+                return@withContext AiResult.Error("مفيش اتصال بالإنترنت دلوقتي.")
+            } catch (_: SocketTimeoutException) {
+                lastError = AiResult.Error("النموذج أخد وقت طويل في الرد، جرب تاني.")
+            } catch (e: HttpStatusException) {
+                // 429 (limit), 5xx (overload), even a bad key/model on one
+                // provider: fall through to the next free brain.
+                lastError = AiResult.Error(mapHttpError(e.code, e.body))
+            } catch (e: EmptyResponseException) {
+                lastError = AiResult.Error(e.userMessage)
+            } catch (e: Exception) {
+                lastError = AiResult.Error("حصلت مشكلة في الاتصال: ${e.localizedMessage ?: "خطأ غير معروف"}")
             }
-        } catch (_: UnknownHostException) {
-            AiResult.Error("مفيش اتصال بالإنترنت دلوقتي.")
-        } catch (_: SocketTimeoutException) {
-            AiResult.Error("النموذج أخد وقت طويل في الرد، جرب تاني.")
-        } catch (e: HttpStatusException) {
-            AiResult.Error(mapHttpError(e.code, e.body))
-        } catch (e: EmptyResponseException) {
-            AiResult.Error(e.userMessage)
-        } catch (e: Exception) {
-            AiResult.Error("حصلت مشكلة في الاتصال: ${e.localizedMessage ?: "خطأ غير معروف"}")
         }
+        lastError ?: AiResult.Error("كل المزودين مش بيردوا دلوقتي، جرب بعد شوية.")
     }
 
     suspend fun testConnection(settings: KaeniSettings): AiResult {
@@ -263,12 +331,12 @@ object AiClient {
 
     private fun callGemini(
         settings: KaeniSettings,
-        apiKey: String,
+        target: BrainTarget,
         history: List<ChatMessage>,
         userPrompt: String
     ): String {
-        val base = settings.baseUrl.trimEnd('/').ifBlank { AiProvider.GEMINI.defaultBaseUrl }
-        val model = settings.modelName.trim()
+        val base = target.baseUrl.trimEnd('/').ifBlank { AiProvider.GEMINI.defaultBaseUrl }
+        val model = target.modelName.trim()
             .removePrefix("models/")
             .ifBlank { AiProvider.GEMINI.defaultModel }
         val endpoint = "$base/v1beta/models/$model:generateContent"
@@ -301,17 +369,18 @@ object AiClient {
                 )
             }
             put("contents", contents)
-            // Generous maxOutputTokens so reasoning/thinking tokens never starve the visible reply.
-            // Omit custom temperature so newer Gemini 3.5+ models never reject or ignore it.
+            // Kaeni speaks one or two sentences; a tight cap keeps every
+            // reply cheap on the free quota. Omit custom temperature so
+            // newer Gemini models never reject or ignore it.
             put(
                 "generationConfig",
-                JSONObject().put("maxOutputTokens", 1024)
+                JSONObject().put("maxOutputTokens", MAX_OUTPUT_TOKENS)
             )
         }
 
         val responseText = postJson(
             urlStr = endpoint,
-            headers = mapOf("x-goog-api-key" to apiKey),
+            headers = mapOf("x-goog-api-key" to target.apiKey),
             payload = body.toString()
         )
 
@@ -350,13 +419,13 @@ object AiClient {
 
     private fun callOpenAiCompatible(
         settings: KaeniSettings,
-        apiKey: String,
+        target: BrainTarget,
         history: List<ChatMessage>,
         userPrompt: String
     ): String {
-        val base = settings.baseUrl.trimEnd('/').ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl }
+        val base = target.baseUrl.trimEnd('/').ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl }
         val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
-        val model = settings.modelName.trim().ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultModel }
+        val model = target.modelName.trim().ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultModel }
 
         val effectiveSystem = buildEffectiveSystemPrompt(settings)
         val messages = JSONArray()
@@ -384,11 +453,11 @@ object AiClient {
             .put("model", model)
             .put("messages", messages)
             .put("temperature", 0.7)
-            .put("max_tokens", 512)
+            .put("max_tokens", MAX_OUTPUT_TOKENS)
 
         val responseText = postJson(
             urlStr = endpoint,
-            headers = mapOf("Authorization" to "Bearer $apiKey"),
+            headers = mapOf("Authorization" to "Bearer ${target.apiKey}"),
             payload = body.toString()
         )
 
@@ -497,8 +566,12 @@ object AiClient {
     }
 
     private fun buildEffectiveSystemPrompt(settings: KaeniSettings): String {
+        // Always enforced, even with a custom persona: short replies keep
+        // free-tier quotas alive and sound natural when spoken.
+        val brevity = "رد دايماً بجملة أو اتنين بالكتير بالعامية المصرية، من غير قوائم أو تنسيق."
         val base = settings.systemPrompt.trim()
-        if (!settings.phoneActionsEnabled) return base
+        val withBrevity = if (base.isNotBlank()) "$base\n$brevity" else brevity
+        if (!settings.phoneActionsEnabled) return withBrevity
         val actionsDoc = """
             
             قدرتك على تنفيذ أوامر على الموبايل:
@@ -514,7 +587,7 @@ object AiClient {
             - فتح محادثة واتساب: [[ACTION:{"type":"OPEN_WHATSAPP","phone":"الرقم إن وجد","text":"نص الرسالة إن وجد"}]]
             مهم: متضيفش تاج [[ACTION:...]] إلا لو المستخدم فعلاً طلب تنفيذ أمر على الموبايل.
         """.trimIndent()
-        return if (base.isNotBlank()) "$base\n$actionsDoc" else actionsDoc
+        return "$withBrevity\n$actionsDoc"
     }
 
     /**

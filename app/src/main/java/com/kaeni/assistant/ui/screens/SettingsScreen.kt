@@ -110,6 +110,8 @@ fun SettingsScreen(
     val scrollState = rememberScrollState()
 
     var showApiKey by remember { mutableStateOf(false) }
+    var showGroqKey by remember { mutableStateOf(false) }
+    var showOpenRouterKey by remember { mutableStateOf(false) }
     var isTestingApi by remember { mutableStateOf(false) }
     var isLoadingModels by remember { mutableStateOf(false) }
     var fetchedModels by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -417,6 +419,106 @@ fun SettingsScreen(
                     }
                 }
 
+                // 1b. Free fallback brains (automatic rotation on limit)
+                SettingsCard(title = "مفاتيح مجانية احتياطية (التناوب التلقائي)") {
+                    Text(
+                        text = "لو المزود الأساسي خلّص حده المجاني (429) أو وقع، كائني بيجرّب دول تلقائياً في نفس الطلب: Groq وبعده OpenRouter. الاتنين ليهم خطة مجانية، فكده صفر تكلفة. المفاتيح بتتحفظ على جهازك فقط.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+
+                    OutlinedTextField(
+                        value = settings.groqApiKey,
+                        onValueChange = { key ->
+                            onUpdateSettings { it.copy(groqApiKey = AiClient.sanitizeApiKey(key)) }
+                        },
+                        label = { Text("مفتاح Groq المجاني") },
+                        placeholder = { Text("gsk_...") },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Key, contentDescription = null, tint = accentColor)
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showGroqKey = !showGroqKey }) {
+                                Icon(
+                                    imageVector = if (showGroqKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showGroqKey) "إخفاء" else "إظهار",
+                                    tint = TextSecondary
+                                )
+                            }
+                        },
+                        visualTransformation = if (showGroqKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
+                        colors = kaeniTextFieldColors(accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = "هات مفتاح مجاني من console.groq.com ← API Keys ← Create API Key.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                    OutlinedTextField(
+                        value = settings.groqModel,
+                        onValueChange = { model ->
+                            onUpdateSettings { it.copy(groqModel = model.trim()) }
+                        },
+                        label = { Text("نموذج Groq") },
+                        singleLine = true,
+                        colors = kaeniTextFieldColors(accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = settings.openRouterApiKey,
+                        onValueChange = { key ->
+                            onUpdateSettings { it.copy(openRouterApiKey = AiClient.sanitizeApiKey(key)) }
+                        },
+                        label = { Text("مفتاح OpenRouter المجاني") },
+                        placeholder = { Text("sk-or-...") },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Key, contentDescription = null, tint = accentColor)
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showOpenRouterKey = !showOpenRouterKey }) {
+                                Icon(
+                                    imageVector = if (showOpenRouterKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showOpenRouterKey) "إخفاء" else "إظهار",
+                                    tint = TextSecondary
+                                )
+                            }
+                        },
+                        visualTransformation = if (showOpenRouterKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
+                        colors = kaeniTextFieldColors(accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = "هات مفتاح مجاني من openrouter.ai ← Keys، واستخدم نموذج آخره :free عشان يفضل مجاني.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                    OutlinedTextField(
+                        value = settings.openRouterModel,
+                        onValueChange = { model ->
+                            onUpdateSettings { it.copy(openRouterModel = model.trim()) }
+                        },
+                        label = { Text("نموذج OpenRouter") },
+                        singleLine = true,
+                        colors = kaeniTextFieldColors(accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
                 // 2. Wake & Service options
                 SettingsCard(title = "التصحية والشغل والموبايل مقفول") {
                     SettingSwitchRow(
@@ -581,8 +683,8 @@ fun SettingsScreen(
                     )
                 }
 
-                // 5. Voice Tuning (Gemini Egyptian TTS + Android fallback)
-                SettingsCard(title = "الصوت المصري الطبيعي (Gemini TTS)") {
+                // 5. Voice Tuning (device TTS default/free, Gemini TTS opt-in)
+                SettingsCard(title = "الصوت") {
                     Text(
                         text = "المحرّك الحالي: ${uiState.activeVoiceEngineLabel}",
                         color = accentColor,
@@ -590,8 +692,8 @@ fun SettingsScreen(
                     )
                     if (settings.provider == AiProvider.GEMINI) {
                         SettingSwitchRow(
-                            title = "صوت مصري طبيعي من Gemini",
-                            subtitle = "يستخدم نفس مفتاح Google AI Studio بتاعك مجاناً — طبيعي وأقرب بكتير من صوت الجهاز",
+                            title = "صوت مصري طبيعي من Gemini (اختياري)",
+                            subtitle = "الافتراضي صوت الجهاز المجاني ومبيستهلكش أي حد. صوت Gemini طبيعي أكتر بس كل رد بيخصم من حد مفتاح جوجل المجاني وبيخلصه بسرعة، فسيبه مقفول لو عايز صفر تكلفة.",
                             checked = settings.useGeminiTts,
                             accentColor = accentColor,
                             onCheckedChange = { v -> onUpdateSettings { it.copy(useGeminiTts = v) } }

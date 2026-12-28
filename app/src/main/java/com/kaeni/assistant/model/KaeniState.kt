@@ -43,8 +43,16 @@ data class KaeniSettings(
     val apiKey: String = "",
     val modelName: String = AiProvider.GEMINI.defaultModel,
     val baseUrl: String = AiProvider.GEMINI.defaultBaseUrl,
+    // Free fallback brains: if the primary provider hits its limit (429) or
+    // errors, AiClient automatically tries these in the same request.
+    val groqApiKey: String = "",
+    val groqModel: String = DEFAULT_GROQ_MODEL,
+    val openRouterApiKey: String = "",
+    val openRouterModel: String = DEFAULT_OPENROUTER_MODEL,
     val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
-    val useGeminiTts: Boolean = true,
+    // Device TextToSpeech is the default (free, no quota). Gemini TTS is
+    // opt-in only because every reply burns the Google key's free limit.
+    val useGeminiTts: Boolean = false,
     val geminiTtsModel: String = DEFAULT_TTS_MODEL,
     val geminiTtsVoice: String = "Achird",
     val geminiTtsStyle: String = DEFAULT_TTS_STYLE,
@@ -62,6 +70,11 @@ data class KaeniSettings(
     val accentHex: String = "#F2F7FA"
 ) {
     companion object {
+        const val GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+        const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+        const val OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+        const val DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
+
         const val DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts"
         const val STUDIO_TTS_MODEL = "gemini-3.8-flash-tts"
         const val DEFAULT_TTS_STYLE =
@@ -70,7 +83,7 @@ data class KaeniSettings(
         const val DEFAULT_SYSTEM_PROMPT =
             "أنت \"كائني\"، مساعد صوتي ذكي ولطيف على شكل روبوت صغير عايش على مكتب المستخدم. " +
             "اتكلم دايماً بالعامية المصرية الطبيعية الودودة والذكية (لهجة قاهرية يومية طبيعية). " +
-            "ردودك قصيرة وواضحة ومناسبة للنطق الصوتي (جملة أو جملتين إلا لو المستخدم طلب تفاصيل). " +
+            "ردودك قصيرة جداً وواضحة ومناسبة للنطق الصوتي: جملة أو اتنين بالكتير، إلا لو المستخدم طلب تفاصيل صراحة. " +
             "ممنوع تستخدم علامات تنسيق زي النجوم أو الهاشتاج أو الإيموجي أو القوائم النقطية لأن ردك بيتقرأ بصوت مسموع."
     }
 }
@@ -88,7 +101,7 @@ data class KaeniUiState(
     val isWakeListening: Boolean = false,
     val hasMicPermission: Boolean = false,
     val ttsLocaleLabel: String = "",
-    val activeVoiceEngineLabel: String = "Gemini مصري"
+    val activeVoiceEngineLabel: String = "صوت الجهاز"
 )
 
 data class ChatMessage(

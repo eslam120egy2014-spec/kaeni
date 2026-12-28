@@ -34,16 +34,33 @@ class SettingsRepository private constructor(context: Context) {
         } else {
             storedModel
         }
+        // One-time migration: Gemini TTS used to be the default and burned the
+        // free Google quota on every reply. Force device TTS once; the user
+        // can re-enable Gemini TTS from Settings if they really want it.
+        if (!prefs.getBoolean(KEY_TTS_DEFAULT_MIGRATED, false)) {
+            prefs.edit()
+                .putBoolean(KEY_USE_GEMINI_TTS, false)
+                .putBoolean(KEY_TTS_DEFAULT_MIGRATED, true)
+                .apply()
+        }
         return KaeniSettings(
             provider = provider,
             apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
             modelName = modelName,
             baseUrl = prefs.getString(KEY_BASE_URL, provider.defaultBaseUrl).orEmpty()
                 .ifBlank { provider.defaultBaseUrl },
+            groqApiKey = prefs.getString(KEY_GROQ_API_KEY, "").orEmpty(),
+            groqModel = prefs.getString(KEY_GROQ_MODEL, KaeniSettings.DEFAULT_GROQ_MODEL)
+                .orEmpty()
+                .ifBlank { KaeniSettings.DEFAULT_GROQ_MODEL },
+            openRouterApiKey = prefs.getString(KEY_OPENROUTER_API_KEY, "").orEmpty(),
+            openRouterModel = prefs.getString(KEY_OPENROUTER_MODEL, KaeniSettings.DEFAULT_OPENROUTER_MODEL)
+                .orEmpty()
+                .ifBlank { KaeniSettings.DEFAULT_OPENROUTER_MODEL },
             systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, KaeniSettings.DEFAULT_SYSTEM_PROMPT)
                 .orEmpty()
                 .ifBlank { KaeniSettings.DEFAULT_SYSTEM_PROMPT },
-            useGeminiTts = prefs.getBoolean(KEY_USE_GEMINI_TTS, true),
+            useGeminiTts = prefs.getBoolean(KEY_USE_GEMINI_TTS, false),
             geminiTtsModel = prefs.getString(KEY_GEMINI_TTS_MODEL, KaeniSettings.DEFAULT_TTS_MODEL)
                 .orEmpty()
                 .ifBlank { KaeniSettings.DEFAULT_TTS_MODEL },
@@ -77,6 +94,10 @@ class SettingsRepository private constructor(context: Context) {
             .putString(KEY_API_KEY, next.apiKey.trim())
             .putString(KEY_MODEL_NAME, next.modelName.trim())
             .putString(KEY_BASE_URL, next.baseUrl.trim())
+            .putString(KEY_GROQ_API_KEY, next.groqApiKey.trim())
+            .putString(KEY_GROQ_MODEL, next.groqModel.trim())
+            .putString(KEY_OPENROUTER_API_KEY, next.openRouterApiKey.trim())
+            .putString(KEY_OPENROUTER_MODEL, next.openRouterModel.trim())
             .putString(KEY_SYSTEM_PROMPT, next.systemPrompt.trim())
             .putBoolean(KEY_USE_GEMINI_TTS, next.useGeminiTts)
             .putString(KEY_GEMINI_TTS_MODEL, next.geminiTtsModel.trim())
@@ -103,8 +124,13 @@ class SettingsRepository private constructor(context: Context) {
         private const val KEY_API_KEY = "api_key"
         private const val KEY_MODEL_NAME = "model_name"
         private const val KEY_BASE_URL = "base_url"
+        private const val KEY_GROQ_API_KEY = "groq_api_key"
+        private const val KEY_GROQ_MODEL = "groq_model"
+        private const val KEY_OPENROUTER_API_KEY = "openrouter_api_key"
+        private const val KEY_OPENROUTER_MODEL = "openrouter_model"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
         private const val KEY_USE_GEMINI_TTS = "use_gemini_tts"
+        private const val KEY_TTS_DEFAULT_MIGRATED = "tts_default_migrated_v1"
         private const val KEY_GEMINI_TTS_MODEL = "gemini_tts_model"
         private const val KEY_GEMINI_TTS_VOICE = "gemini_tts_voice"
         private const val KEY_GEMINI_TTS_STYLE = "gemini_tts_style"
