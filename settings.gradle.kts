@@ -22,3 +22,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Kaeni"
 include(":app")
+
