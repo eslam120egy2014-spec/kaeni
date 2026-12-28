@@ -1,0 +1,886 @@
+package com.kaeni.assistant.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.kaeni.assistant.ai.AiClient
+import com.kaeni.assistant.ai.AiResult
+import com.kaeni.assistant.ai.ModelsResult
+import com.kaeni.assistant.model.AiProvider
+import com.kaeni.assistant.model.GeminiVoicePresets
+import com.kaeni.assistant.model.KaeniSettings
+import com.kaeni.assistant.model.KaeniUiState
+import com.kaeni.assistant.ui.theme.AccentOptions
+import com.kaeni.assistant.ui.theme.BorderSubtle
+import com.kaeni.assistant.ui.theme.ErrorAmber
+import com.kaeni.assistant.ui.theme.OledBlack
+import com.kaeni.assistant.ui.theme.SurfaceDark
+import com.kaeni.assistant.ui.theme.SurfaceElevated
+import com.kaeni.assistant.ui.theme.TextPrimary
+import com.kaeni.assistant.ui.theme.TextSecondary
+import com.kaeni.assistant.ui.theme.parseHexColor
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+/**
+ * Clean RTL Arabic settings screen for configuring AI API keys, voice, brightness, and wake word.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SettingsScreen(
+    settings: KaeniSettings,
+    uiState: KaeniUiState,
+    accentColor: Color,
+    isBatteryUnrestricted: Boolean,
+    onUpdateSettings: ((KaeniSettings) -> KaeniSettings) -> Unit,
+    onBack: () -> Unit,
+    onTestVoice: () -> Unit,
+    onClearHistory: () -> Unit,
+    onToggleService: (Boolean) -> Unit,
+    onRequestBatteryExemption: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
+
+    var showApiKey by remember { mutableStateOf(false) }
+    var isTestingApi by remember { mutableStateOf(false) }
+    var isLoadingModels by remember { mutableStateOf(false) }
+    var fetchedModels by remember { mutableStateOf<List<String>>(emptyList()) }
+    var apiTestMessage by remember { mutableStateOf<String?>(null) }
+    var apiTestOk by remember { mutableStateOf(false) }
+    var historyClearedFlag by remember { mutableStateOf(false) }
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(OledBlack)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            // Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                        contentDescription = "رجوع",
+                        tint = TextPrimary
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Column {
+                    Text(
+                        text = "إعدادات كائني",
+                        color = TextPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "مفتاح الذكاء الاصطناعي والصوت والشاشة",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                // 1. AI Model & API Key
+                SettingsCard(title = "مفتاح الذكاء الاصطناعي (API)") {
+                    Text(
+                        text = "اختار مزوّد الخدمة",
+                        color = TextSecondary,
+                        fontSize = 13.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AiProvider.entries.forEach { provider ->
+                            val selected = settings.provider == provider
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    apiTestMessage = null
+                                    onUpdateSettings {
+                                        it.copy(
+                                            provider = provider,
+                                            modelName = provider.defaultModel,
+                                            baseUrl = provider.defaultBaseUrl
+                                        )
+                                    }
+                                },
+                                label = { Text(provider.displayName, fontSize = 13.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = accentColor.copy(alpha = 0.20f),
+                                    selectedLabelColor = accentColor,
+                                    containerColor = SurfaceElevated,
+                                    labelColor = TextSecondary
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    selectedBorderColor = accentColor.copy(alpha = 0.7f),
+                                    borderColor = BorderSubtle
+                                )
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = settings.apiKey,
+                        onValueChange = { key ->
+                            apiTestMessage = null
+                            fetchedModels = emptyList()
+                            onUpdateSettings { it.copy(apiKey = AiClient.sanitizeApiKey(key)) }
+                        },
+                        label = { Text("مفتاح الـ API") },
+                        placeholder = {
+                            Text(
+                                if (settings.provider == AiProvider.GEMINI) "AIzaSy... أو مفتاح AI Studio" else "sk-..."
+                            )
+                        },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Key, contentDescription = null, tint = accentColor)
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showApiKey = !showApiKey }) {
+                                Icon(
+                                    imageVector = if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showApiKey) "إخفاء" else "إظهار",
+                                    tint = TextSecondary
+                                )
+                            }
+                        },
+                        visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
+                        colors = kaeniTextFieldColors(accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Text(
+                        text = if (settings.provider == AiProvider.GEMINI) {
+                            "اعمل مفتاح من Google AI Studio (aistudio.google.com). ملاحظة: المفتاح الجديد بياخد حوالي دقيقة عشان يتفعل، ولو عندك مفتاح قديم «Unrestricted» اعمل مفتاح جديد. بيتحفظ على جهازك فقط."
+                        } else {
+                            "يدعم OpenAI وأي خدمة متوافقة زي Groq وOpenRouter وDeepSeek وOllama."
+                        },
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+
+                    OutlinedTextField(
+                        value = settings.modelName,
+                        onValueChange = { model ->
+                            onUpdateSettings { it.copy(modelName = model.trim().removePrefix("models/")) }
+                        },
+                        label = { Text("اسم النموذج (Model)") },
+                        singleLine = true,
+                        colors = kaeniTextFieldColors(accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    val defaultPresets = if (settings.provider == AiProvider.GEMINI) {
+                        listOf("gemini-3.5-flash-lite", "gemini-helium", "gemini-flash-latest")
+                    } else {
+                        listOf("gpt-4o-mini", "gpt-4.1-mini", "llama-3.3-70b-versatile")
+                    }
+                    val presets = if (settings.provider == AiProvider.GEMINI && fetchedModels.isNotEmpty()) {
+                        fetchedModels
+                    } else {
+                        defaultPresets
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        presets.forEach { preset ->
+                            val selected = settings.modelName == preset
+                            Text(
+                                text = preset,
+                                color = if (selected) accentColor else TextSecondary,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (selected) accentColor.copy(alpha = 0.14f) else SurfaceElevated)
+                                    .border(
+                                        1.dp,
+                                        if (selected) accentColor.copy(alpha = 0.5f) else BorderSubtle,
+                                        RoundedCornerShape(50)
+                                    )
+                                    .clickable { onUpdateSettings { it.copy(modelName = preset) } }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+
+                    if (settings.provider == AiProvider.GEMINI) {
+                        TextButton(
+                            onClick = {
+                                scope.launch {
+                                    isLoadingModels = true
+                                    apiTestMessage = null
+                                    when (val res = AiClient.listGeminiModels(settings)) {
+                                        is ModelsResult.Success -> {
+                                            fetchedModels = res.models
+                                            if (settings.modelName !in res.models) {
+                                                onUpdateSettings { it.copy(modelName = res.models.first()) }
+                                            }
+                                            apiTestOk = true
+                                            apiTestMessage = "تمام! جبت لك ${res.models.size} نموذج متاح على مفتاحك — اختار واحد واضغط «اختبر الاتصال»."
+                                        }
+                                        is ModelsResult.Error -> {
+                                            apiTestOk = false
+                                            apiTestMessage = res.userMessage
+                                        }
+                                    }
+                                    isLoadingModels = false
+                                }
+                            },
+                            enabled = !isLoadingModels
+                        ) {
+                            if (isLoadingModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = accentColor
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = accentColor)
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "جلب النماذج المتاحة لمفتاحي",
+                                color = accentColor,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+
+                    if (settings.provider == AiProvider.OPENAI_COMPATIBLE) {
+                        OutlinedTextField(
+                            value = settings.baseUrl,
+                            onValueChange = { url -> onUpdateSettings { it.copy(baseUrl = url) } },
+                            label = { Text("رابط الـ Base URL") },
+                            singleLine = true,
+                            colors = kaeniTextFieldColors(accentColor),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    isTestingApi = true
+                                    apiTestMessage = null
+                                    when (val res = AiClient.testConnection(settings)) {
+                                        is AiResult.Success -> {
+                                            apiTestOk = true
+                                            apiTestMessage = "شغال تمام! رد كائني: \"${res.reply}\""
+                                        }
+                                        is AiResult.Error -> {
+                                            apiTestOk = false
+                                            apiTestMessage = res.userMessage
+                                        }
+                                    }
+                                    isTestingApi = false
+                                }
+                            },
+                            enabled = !isTestingApi,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = accentColor,
+                                contentColor = Color(0xFF001C1A)
+                            ),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (isTestingApi) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color(0xFF001C1A)
+                                )
+                            } else {
+                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(17.dp))
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("اختبر الاتصال", fontWeight = FontWeight.SemiBold)
+                        }
+
+                        OutlinedButton(
+                            onClick = onTestVoice,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = accentColor),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("اختبر الصوت")
+                        }
+                    }
+
+                    apiTestMessage?.let { msg ->
+                        Text(
+                            text = msg,
+                            color = if (apiTestOk) accentColor else ErrorAmber,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background((if (apiTestOk) accentColor else ErrorAmber).copy(alpha = 0.10f))
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+
+                // 2. Wake & Service options
+                SettingsCard(title = "التصحية والشغل والموبايل مقفول") {
+                    SettingSwitchRow(
+                        title = "خدمة الخلفية (Foreground Service)",
+                        subtitle = if (uiState.isServiceRunning) "شغالة دلوقتي عشان كائني يفضل جاهز" else "متوقفة",
+                        checked = uiState.isServiceRunning,
+                        accentColor = accentColor,
+                        onCheckedChange = onToggleService
+                    )
+
+                    SettingSwitchRow(
+                        title = "كلمة تنبيه صوتية (للشغل والموبايل مقفول)",
+                        subtitle = "بتخلي كائني يسمعك حتى لو قفلت الشاشة بزرار الباور (تستهلك بطارية أكتر).",
+                        checked = settings.wakeWordEnabled,
+                        accentColor = accentColor,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(wakeWordEnabled = enabled) }
+                        }
+                    )
+
+                    if (settings.wakeWordEnabled) {
+                        OutlinedTextField(
+                            value = settings.wakeWords,
+                            onValueChange = { words -> onUpdateSettings { it.copy(wakeWords = words) } },
+                            label = { Text("كلمات التنبيه (مفصولة بفاصلة)") },
+                            singleLine = true,
+                            colors = kaeniTextFieldColors(accentColor),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        SettingSwitchRow(
+                            title = "إيقاظ الشاشة وقت النداء",
+                            subtitle = "ينوّر وش كائني فوق شاشة القفل أول ما تناديه",
+                            checked = settings.wakeScreenOnCall,
+                            accentColor = accentColor,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(wakeScreenOnCall = v) } }
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onRequestBatteryExemption,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = if (isBatteryUnrestricted) accentColor else ErrorAmber
+                        ),
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            (if (isBatteryUnrestricted) accentColor else ErrorAmber).copy(alpha = 0.5f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = if (isBatteryUnrestricted) Icons.Rounded.Check else Icons.Rounded.Key,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isBatteryUnrestricted) {
+                                "مستثنى من توفير البطارية ✓"
+                            } else {
+                                "السماح بالعمل بدون إيقاف (الموبايل مقفول)"
+                            },
+                            fontSize = 13.sp
+                        )
+                    }
+                    Text(
+                        text = "عشان يفضل شغال والموبايل مقفول على المكتب: فعّل كلمة التنبيه + استثناء توفير البطارية. أو سيب الموبايل على شاشة كائني السوداء ودوس عليه في أي وقت.",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    )
+
+                    SettingSwitchRow(
+                        title = "التحكم في الموبايل (الخرايط، أوبر، البرامج)",
+                        subtitle = "جرّب تقوله: «افتحلي الخريطة على مدينة نصر»، «افتح أوبر على مطار القاهرة»، «افتح واتساب»، «صحّيني الساعة 7»، أو «اعمل تايمر 10 دقايق».",
+                        checked = settings.phoneActionsEnabled,
+                        accentColor = accentColor,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(phoneActionsEnabled = v) } }
+                    )
+                }
+
+                // 3. Appearance (Robot Face Accent)
+                SettingsCard(title = "لون وش كائني") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        AccentOptions.forEach { (hex, name) ->
+                            val swatch = parseHexColor(hex)
+                            val selected = settings.accentHex.equals(hex, ignoreCase = true)
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.clickable {
+                                    onUpdateSettings { it.copy(accentHex = hex) }
+                                }
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(swatch.copy(alpha = if (selected) 1f else 0.72f))
+                                        .border(
+                                            width = if (selected) 2.5.dp else 1.dp,
+                                            color = if (selected) Color.White else BorderSubtle,
+                                            shape = CircleShape
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            Icons.Rounded.Check,
+                                            contentDescription = name,
+                                            tint = Color.Black,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = name,
+                                    color = if (selected) TextPrimary else TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 4. Display & Brightness
+                SettingsCard(title = "الشاشة والسطوع (Always On Display)") {
+                    SettingSlider(
+                        label = "سطوع وقت النوم",
+                        valueText = "${(settings.sleepBrightness * 100).roundToInt()}%",
+                        value = settings.sleepBrightness,
+                        range = 0.01f..0.40f,
+                        accentColor = accentColor,
+                        onValueChange = { v -> onUpdateSettings { it.copy(sleepBrightness = v) } }
+                    )
+
+                    SettingSlider(
+                        label = "سطوع وقت الكلام",
+                        valueText = "${(settings.awakeBrightness * 100).roundToInt()}%",
+                        value = settings.awakeBrightness,
+                        range = 0.30f..1.0f,
+                        accentColor = accentColor,
+                        onValueChange = { v -> onUpdateSettings { it.copy(awakeBrightness = v) } }
+                    )
+
+                    SettingSwitchRow(
+                        title = "إظهار النص على الشاشة",
+                        subtitle = "يعرض كلامك ورد كائني تحت الوش",
+                        checked = settings.showCaptions,
+                        accentColor = accentColor,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(showCaptions = v) } }
+                    )
+
+                    SettingSwitchRow(
+                        title = "حماية شاشة OLED من التطبيع",
+                        subtitle = "تحريك خفيف غير ملحوظ كل دقيقة وقت النوم",
+                        checked = settings.burnInShiftEnabled,
+                        accentColor = accentColor,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(burnInShiftEnabled = v) } }
+                    )
+                }
+
+                // 5. Voice Tuning (Gemini Egyptian TTS + Android fallback)
+                SettingsCard(title = "الصوت المصري الطبيعي (Gemini TTS)") {
+                    Text(
+                        text = "المحرّك الحالي: ${uiState.activeVoiceEngineLabel}",
+                        color = accentColor,
+                        fontSize = 12.sp
+                    )
+                    if (settings.provider == AiProvider.GEMINI) {
+                        SettingSwitchRow(
+                            title = "صوت مصري طبيعي من Gemini",
+                            subtitle = "يستخدم نفس مفتاح Google AI Studio بتاعك مجاناً — طبيعي وأقرب بكتير من صوت الجهاز",
+                            checked = settings.useGeminiTts,
+                            accentColor = accentColor,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(useGeminiTts = v) } }
+                        )
+
+                        if (settings.useGeminiTts) {
+                            Text(
+                                text = "اختار نبرة الصوت",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                GeminiVoicePresets.forEach { preset ->
+                                    val selected = settings.geminiTtsVoice == preset.id
+                                    Text(
+                                        text = "${preset.label} (${preset.id})",
+                                        color = if (selected) accentColor else TextSecondary,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(if (selected) accentColor.copy(alpha = 0.14f) else SurfaceElevated)
+                                            .border(
+                                                1.dp,
+                                                if (selected) accentColor.copy(alpha = 0.5f) else BorderSubtle,
+                                                RoundedCornerShape(50)
+                                            )
+                                            .clickable { onUpdateSettings { it.copy(geminiTtsVoice = preset.id) } }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf(
+                                    KaeniSettings.DEFAULT_TTS_MODEL to "سريع (Flash-Lite)",
+                                    KaeniSettings.STUDIO_TTS_MODEL to "أعلى جودة (Flash)"
+                                ).forEach { (modelId, label) ->
+                                    val selected = settings.geminiTtsModel == modelId
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { onUpdateSettings { it.copy(geminiTtsModel = modelId) } },
+                                        label = { Text(label, fontSize = 12.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = accentColor.copy(alpha = 0.20f),
+                                            selectedLabelColor = accentColor,
+                                            containerColor = SurfaceElevated,
+                                            labelColor = TextSecondary
+                                        ),
+                                        border = FilterChipDefaults.filterChipBorder(
+                                            enabled = true,
+                                            selected = selected,
+                                            selectedBorderColor = accentColor.copy(alpha = 0.7f),
+                                            borderColor = BorderSubtle
+                                        )
+                                    )
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = onTestVoice,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = accentColor),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("اسمع تجربة الصوت المصري", fontSize = 13.sp)
+                            }
+                            if (uiState.errorMessage.isNotBlank()) {
+                                Text(
+                                    text = uiState.errorMessage,
+                                    color = ErrorAmber,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ErrorAmber.copy(alpha = 0.10f))
+                                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (!settings.useGeminiTts || settings.provider != AiProvider.GEMINI) {
+                        if (uiState.ttsLocaleLabel.isNotBlank()) {
+                            Text(
+                                text = "صوت الجهاز: ${uiState.ttsLocaleLabel}",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        SettingSlider(
+                            label = "سرعة الكلام",
+                            valueText = String.format("%.2fx", settings.speechRate),
+                            value = settings.speechRate,
+                            range = 0.7f..1.4f,
+                            accentColor = accentColor,
+                            onValueChange = { v -> onUpdateSettings { it.copy(speechRate = v) } }
+                        )
+                        SettingSlider(
+                            label = "نبرة الصوت (Pitch)",
+                            valueText = String.format("%.2fx", settings.speechPitch),
+                            value = settings.speechPitch,
+                            range = 0.75f..1.4f,
+                            accentColor = accentColor,
+                            onValueChange = { v -> onUpdateSettings { it.copy(speechPitch = v) } }
+                        )
+                    }
+
+                    SettingSlider(
+                        label = "الانتظار قبل الرجوع للنوم",
+                        valueText = String.format("%.1f ثانية", settings.returnToSleepDelayMs / 1000f),
+                        value = settings.returnToSleepDelayMs / 1000f,
+                        range = 0.5f..6.0f,
+                        accentColor = accentColor,
+                        onValueChange = { sec ->
+                            onUpdateSettings { it.copy(returnToSleepDelayMs = (sec * 1000f).toLong()) }
+                        }
+                    )
+                }
+
+                // 6. Persona & Memory
+                SettingsCard(title = "شخصية كائني والذاكرة") {
+                    OutlinedTextField(
+                        value = settings.systemPrompt,
+                        onValueChange = { p -> onUpdateSettings { it.copy(systemPrompt = p) } },
+                        label = { Text("تعليمات الشخصية (System Prompt)") },
+                        minLines = 3,
+                        maxLines = 6,
+                        colors = kaeniTextFieldColors(accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            onClick = {
+                                onUpdateSettings { it.copy(systemPrompt = KaeniSettings.DEFAULT_SYSTEM_PROMPT) }
+                            }
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = TextSecondary)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("استرجاع الافتراضي", color = TextSecondary, fontSize = 12.sp)
+                        }
+
+                        TextButton(
+                            onClick = {
+                                onClearHistory()
+                                historyClearedFlag = true
+                            }
+                        ) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp), tint = accentColor)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (historyClearedFlag) "اتمسحت الذاكرة ✓" else "مسح سياق المحادثة",
+                                color = accentColor,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+
+                // Start/Return CTA
+                Button(
+                    onClick = onBack,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SurfaceElevated,
+                        contentColor = TextPrimary
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .border(1.dp, BorderSubtle, RoundedCornerShape(14.dp))
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("رجوع لشاشة كائني", fontWeight = FontWeight.Medium)
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsCard(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(SurfaceDark)
+            .border(1.dp, BorderSubtle, RoundedCornerShape(18.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = title,
+            color = TextPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        content()
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    accentColor: Color,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(text = title, color = TextPrimary, fontSize = 14.sp)
+            Text(text = subtitle, color = TextSecondary, fontSize = 12.sp, lineHeight = 16.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFF001C1A),
+                checkedTrackColor = accentColor,
+                uncheckedTrackColor = SurfaceElevated,
+                uncheckedThumbColor = TextSecondary
+            )
+        )
+    }
+}
+
+@Composable
+private fun SettingSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    accentColor: Color,
+    onValueChange: (Float) -> Unit
+) {
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(text = label, color = TextPrimary, fontSize = 13.sp)
+            Text(text = valueText, color = accentColor, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = accentColor,
+                activeTrackColor = accentColor,
+                inactiveTrackColor = BorderSubtle
+            )
+        )
+    }
+}
+
+@Composable
+private fun kaeniTextFieldColors(accentColor: Color) = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = accentColor,
+    unfocusedBorderColor = BorderSubtle,
+    focusedLabelColor = accentColor,
+    unfocusedLabelColor = TextSecondary,
+    cursorColor = accentColor,
+    focusedTextColor = TextPrimary,
+    unfocusedTextColor = TextPrimary,
+    focusedContainerColor = SurfaceElevated,
+    unfocusedContainerColor = SurfaceElevated
+)
