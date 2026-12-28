@@ -17,3 +17,4 @@ object KaeniStateHolder {
         _uiState.update(transform)
     }
 }
+
