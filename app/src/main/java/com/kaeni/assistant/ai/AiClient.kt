@@ -532,3 +532,4 @@ object AiClient {
     private class HttpStatusException(val code: Int, val body: String) : Exception("HTTP $code")
     private class EmptyResponseException(val userMessage: String) : Exception(userMessage)
 }
+
