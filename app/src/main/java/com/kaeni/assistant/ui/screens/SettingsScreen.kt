@@ -80,6 +80,7 @@ import com.kaeni.assistant.model.EdgeVoicePresets
 import com.kaeni.assistant.model.GeminiVoicePresets
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.KaeniUiState
+import com.kaeni.assistant.wake.WakePhrase
 import com.kaeni.assistant.ui.theme.AccentOptions
 import com.kaeni.assistant.ui.theme.BorderSubtle
 import com.kaeni.assistant.ui.theme.ErrorAmber
@@ -113,8 +114,8 @@ fun SettingsScreen(
     onRequestOverlayPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onRequestFullScreenIntent: () -> Unit,
-    onEnrollWakeWord: () -> Unit,
-    onClearWakeTemplates: () -> Unit
+    onEnrollWakeWord: (WakePhrase) -> Unit,
+    onClearWakeTemplates: (WakePhrase) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
@@ -715,8 +716,8 @@ fun SettingsScreen(
                 // 2. Wake & Service options
                 SettingsCard(title = "التشغيل والموبايل مقفول") {
                     SettingSwitchRow(
-                        title = "كلمة تنبيه صوتية — «يا كائني» والموبايل مقفول",
-                        subtitle = "ده الحل الأساسي دلوقتي: محرك سمع على الجهاز نفسه بيتعلم صوتك وانت بتقول «يا كائني»، وبيفضل سامع والموبايل مقفول عادي والشاشة مطفية، من غير نت ومن غير ما يحرق أي مفتاح. سجل صوتك ٣ مرات تحت الأول، وبعدين اقفل الموبايل بالباور وناديه. بصراحة: هو متعلم صوتك انت في أوضتك، فصوت حد تاني أو تلفزيون عالي أو بعد عن الموبايل ممكن يخليه ميسمعش أو يصحى غلط، وظبط الحساسية تحت على حسب تجربتك.",
+                        title = "كلمة تنبيه صوتية — والموبايل مفتوح أو مقفول",
+                        subtitle = "ده الحل الأساسي دلوقتي: محرك سمع على الجهاز نفسه بيتعلم صوتك، وبيفضل سامع والموبايل مفتوح وانت في أي تطبيق أو مقفول عادي والشاشة مطفية، من غير نت ومن غير ما يحرق أي مفتاح. «يا كائني» هي الافتراضية، وتقدر كمان تختار أي كلمة من عندك تحت وتسجلها بصوتك فتصحيه هي كمان. بصراحة: هو متعلم صوتك انت في أوضتك، فصوت حد تاني أو تلفزيون عالي أو بعد عن الموبايل ممكن يخليه ميسمعش أو يصحى غلط، وظبط الحساسية تحت على حسب تجربتك. ولو فيه مكالمة أو تطبيق تاني بيسجل، كائني بيوقف السمع لوحده ويرجع لما الميكروفون يفضى.",
                         checked = settings.wakeWordEnabled,
                         accentColor = accentColor,
                         onCheckedChange = { enabled ->
@@ -755,13 +756,15 @@ fun SettingsScreen(
                             )
                         }
                         Button(
-                            onClick = onEnrollWakeWord,
+                            onClick = { onEnrollWakeWord(WakePhrase.KAENI) },
                             enabled = !uiState.isEnrollingWakeWord,
                             colors = ButtonDefaults.buttonColors(containerColor = accentColor),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = if (uiState.isEnrollingWakeWord) {
+                                text = if (uiState.isEnrollingWakeWord &&
+                                    uiState.wakeEnrollingPhraseName == "يا كائني"
+                                ) {
                                     "بيسمعك… قول «يا كائني»"
                                 } else {
                                     "سجل صوتي: «يا كائني» (${uiState.wakeTemplateCount}/٣)"
@@ -772,15 +775,79 @@ fun SettingsScreen(
                         }
                         if (uiState.wakeTemplateCount > 0) {
                             OutlinedButton(
-                                onClick = onClearWakeTemplates,
+                                onClick = { onClearWakeTemplates(WakePhrase.KAENI) },
                                 enabled = !uiState.isEnrollingWakeWord,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("امسح عينات صوتي وابدأ من جديد")
+                                Text("امسح عينات «يا كائني» وابدأ من جديد")
+                            }
+                        }
+                        // User-chosen wake phrase: name it, enroll it.
+                        Text(
+                            text = "كلمتك انت",
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "اختار أي كلمة تناديه بيها وسجلها بصوتك ٣ مرات، وهتصحيه والموبايل مفتوح أو مقفول زي «يا كائني» بالظبط. «يا كو» دي مجرد مثال، غيّر الاسم لأي كلمة تعجبك. ملحوظة: الكلمة القصيرة قوي شبه كلام عادي كتير، فعتبة سماعها مشددة تلقائياً عشان ميصحاش غلط، ولو غيّرت الكلمة بعد التسجيل امسح عيناتها وسجل من جديد.",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                        OutlinedTextField(
+                            value = settings.customWakePhraseName,
+                            onValueChange = { name ->
+                                onUpdateSettings { it.copy(customWakePhraseName = name) }
+                            },
+                            label = { Text("اسم كلمة التنبيه بتاعتك") },
+                            placeholder = { Text("يا كو") },
+                            singleLine = true,
+                            colors = kaeniTextFieldColors(accentColor),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = when {
+                                uiState.wakeCustomTemplateCount == 0 ->
+                                    "لسه مسجلتش «${settings.customWakePhraseName.ifBlank { "يا كو" }}». دوس الزرار وقولها بصوتك الطبيعي، وكررها ٣ مرات."
+                                uiState.wakeCustomTemplateCount < 3 ->
+                                    "اتعلم ${uiState.wakeCustomTemplateCount} من ٣ عينات لـ«${settings.customWakePhraseName.ifBlank { "يا كو" }}». كمل تسجيل عشان يسمعك بثقة."
+                                else ->
+                                    "اتعلم «${settings.customWakePhraseName.ifBlank { "يا كو" }}» بصوتك (${uiState.wakeCustomTemplateCount} عينات) وبيسمعها على الجهاز."
+                            },
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                        Button(
+                            onClick = { onEnrollWakeWord(WakePhrase.CUSTOM) },
+                            enabled = !uiState.isEnrollingWakeWord,
+                            colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (uiState.isEnrollingWakeWord &&
+                                    uiState.wakeEnrollingPhraseName != "يا كائني"
+                                ) {
+                                    "بيسمعك… قول «${settings.customWakePhraseName.ifBlank { "يا كو" }}»"
+                                } else {
+                                    "سجل كلمتي: «${settings.customWakePhraseName.ifBlank { "يا كو" }}» (${uiState.wakeCustomTemplateCount}/٣)"
+                                },
+                                color = Color.Black,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (uiState.wakeCustomTemplateCount > 0) {
+                            OutlinedButton(
+                                onClick = { onClearWakeTemplates(WakePhrase.CUSTOM) },
+                                enabled = !uiState.isEnrollingWakeWord,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("امسح عينات كلمتي وابدأ من جديد")
                             }
                         }
                         SettingSlider(
-                            label = "حساسية سماع «يا كائني»",
+                            label = "حساسية سماع كلمة التنبيه",
                             valueText = "${(settings.wakeSensitivity * 100).roundToInt()}%",
                             value = settings.wakeSensitivity,
                             range = 0f..1f,
@@ -790,7 +857,7 @@ fun SettingsScreen(
                             }
                         )
                         Text(
-                            text = "لو بيصحى لوحده من كلام حواليه قلل الحساسية، ولو بينادي ومبيسمعكش زودها أو سجل عينات زيادة من نفس المكان اللي هتناديه منه.",
+                            text = "الحساسية دي للكلمتين مع بعض، وكلمتك لو قصيرة عتبتها مشددة زيادة لوحدها. لو بيصحى لوحده من كلام حواليه قلل الحساسية، ولو بينادي ومبيسمعكش زودها أو سجل عينات زيادة من نفس المكان اللي هتناديه منه.",
                             color = TextSecondary,
                             fontSize = 11.sp,
                             lineHeight = 16.sp
@@ -883,7 +950,7 @@ fun SettingsScreen(
                             "• ادخل «البطارية» أو «توفير البطارية» واختار «بدون قيود» (No restrictions).\n" +
                             "• على شاومي كمان: «الأذونات الأخرى» ← فعّل «الظهور على شاشة القفل» و«عرض النوافذ المنبثقة أثناء العمل في الخلفية» لو موجودين، دول اللي بيمنعوا الوش يطلع فوق القفل.\n" +
                             "• ومتشيلش كائني من الشاشات الأخيرة (Recents) وانت عايزه صاحي، ولو شيلته هيرجع لوحده طالما الخطوات اللي فوق معمولة.\n" +
-                            "بعدها فعّل «كلمة تنبيه صوتية» فوق وسجل صوتك ٣ مرات، واقفل الموبايل بالباور عادي وناديه «يا كائني»: الوش هيطلع فوق القفل ويسمع أمرك. وضع المكتب اختياري لو عايز الوش صاحي على طول.",
+                            "بعدها فعّل «كلمة تنبيه صوتية» فوق وسجل «يا كائني» وكلمتك ٣ مرات لكل واحدة، وناديه بأي واحدة والموبايل مفتوح وانت في أي تطبيق أو مقفول بالباور عادي: الوش هيطلع ويسمع أمرك. وضع المكتب اختياري لو عايز الوش صاحي على طول.",
                         color = TextSecondary,
                         fontSize = 11.sp,
                         lineHeight = 16.sp

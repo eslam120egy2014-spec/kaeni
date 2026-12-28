@@ -108,6 +108,14 @@ class MainActivity : ComponentActivity() {
                 applyWindowBrightness(targetBrightness)
             }
 
+            // A wake call (either phrase, phone open or locked) always
+            // lands on the face, even if Settings was open.
+            LaunchedEffect(uiState.robotState) {
+                if (uiState.robotState == RobotState.LISTENING) {
+                    showSettings = false
+                }
+            }
+
             // Keep immersive full-screen on AOD face screen, show system bars in Settings for ease
             LaunchedEffect(showSettings) {
                 setImmersiveMode(!showSettings)
@@ -185,7 +193,7 @@ class MainActivity : ComponentActivity() {
                             onRequestFullScreenIntent = {
                                 requestFullScreenIntentPermission()
                             },
-                            onEnrollWakeWord = {
+                            onEnrollWakeWord = { phrase ->
                                 if (hasMicPermission) {
                                     settingsRepo.update {
                                         it.copy(
@@ -195,7 +203,8 @@ class MainActivity : ComponentActivity() {
                                     }
                                     KaeniService.sendAction(
                                         this@MainActivity,
-                                        KaeniService.ACTION_ENROLL_WAKE_WORD
+                                        KaeniService.ACTION_ENROLL_WAKE_WORD,
+                                        phrase
                                     )
                                 } else {
                                     permissionLauncher.launch(
@@ -203,10 +212,11 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                             },
-                            onClearWakeTemplates = {
+                            onClearWakeTemplates = { phrase ->
                                 KaeniService.sendAction(
                                     this@MainActivity,
-                                    KaeniService.ACTION_CLEAR_WAKE_TEMPLATES
+                                    KaeniService.ACTION_CLEAR_WAKE_TEMPLATES,
+                                    phrase
                                 )
                             }
                         )

@@ -80,6 +80,8 @@ class SettingsRepository private constructor(context: Context) {
             wakeWords = prefs.getString(KEY_WAKE_WORDS, "كائني,يا كائني,اصحى").orEmpty()
                 .ifBlank { "كائني,يا كائني,اصحى" },
             wakeSensitivity = prefs.getFloat(KEY_WAKE_SENSITIVITY, 0.55f).coerceIn(0f, 1f),
+            customWakePhraseName = prefs.getString(KEY_CUSTOM_WAKE_PHRASE, "يا كو").orEmpty()
+                .ifBlank { "يا كو" },
             wakeScreenOnCall = prefs.getBoolean(KEY_WAKE_SCREEN_ON_CALL, true),
             phoneActionsEnabled = prefs.getBoolean(KEY_PHONE_ACTIONS_ENABLED, true),
             sleepBrightness = prefs.getFloat(KEY_SLEEP_BRIGHTNESS, 0.06f).coerceIn(0.01f, 0.5f),
@@ -117,6 +119,7 @@ class SettingsRepository private constructor(context: Context) {
             .putBoolean(KEY_WAKE_WORD_ENABLED, next.wakeWordEnabled)
             .putString(KEY_WAKE_WORDS, next.wakeWords.trim())
             .putFloat(KEY_WAKE_SENSITIVITY, next.wakeSensitivity.coerceIn(0f, 1f))
+            .putString(KEY_CUSTOM_WAKE_PHRASE, next.customWakePhraseName.trim().ifBlank { "يا كو" })
             .putBoolean(KEY_WAKE_SCREEN_ON_CALL, next.wakeScreenOnCall)
             .putBoolean(KEY_PHONE_ACTIONS_ENABLED, next.phoneActionsEnabled)
             .putFloat(KEY_SLEEP_BRIGHTNESS, next.sleepBrightness)
@@ -153,6 +156,7 @@ class SettingsRepository private constructor(context: Context) {
         private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
         private const val KEY_WAKE_WORDS = "wake_words"
         private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity"
+        private const val KEY_CUSTOM_WAKE_PHRASE = "custom_wake_phrase_name"
         private const val KEY_WAKE_SCREEN_ON_CALL = "wake_screen_on_call"
         private const val KEY_PHONE_ACTIONS_ENABLED = "phone_actions_enabled"
         private const val KEY_SLEEP_BRIGHTNESS = "sleep_brightness"

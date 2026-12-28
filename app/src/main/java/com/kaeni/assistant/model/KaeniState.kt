@@ -86,6 +86,10 @@ data class KaeniSettings(
     // 0 = strict (fewer false wakes, may miss), 1 = forgiving.
     val wakeSensitivity: Float = 0.55f,
     val wakeWords: String = "كائني,يا كائني,اصحى",
+    // User-chosen wake phrase: any word he names here and enrolls with
+    // his own voice. «يا كو» is only the default example; «يا كائني»
+    // always stays enrolled separately.
+    val customWakePhraseName: String = "يا كو",
     val wakeScreenOnCall: Boolean = true,
     val phoneActionsEnabled: Boolean = true,
     val sleepBrightness: Float = 0.06f,
@@ -129,6 +133,8 @@ data class KaeniUiState(
     val isTtsReady: Boolean = false,
     val isWakeListening: Boolean = false,
     val wakeTemplateCount: Int = 0,
+    val wakeCustomTemplateCount: Int = 0,
+    val wakeEnrollingPhraseName: String = "",
     val wakeEngineStatus: String = "",
     val isEnrollingWakeWord: Boolean = false,
     val wakeEnrollmentMessage: String = "",

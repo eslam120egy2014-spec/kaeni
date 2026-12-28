@@ -13,6 +13,8 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
 import android.media.MediaPlayer
 import android.os.BatteryManager
 import android.os.Build
@@ -47,6 +49,7 @@ import com.kaeni.assistant.model.AiProvider
 import com.kaeni.assistant.model.ChatMessage
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.RobotState
+import com.kaeni.assistant.wake.WakePhrase
 import com.kaeni.assistant.wake.WakeWordEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -64,7 +67,9 @@ import java.util.UUID
 /**
  * Foreground Service keeping Kaeni alive even while the phone is locked:
  * - On-device wake-word engine (wake/WakeWordEngine) listening for
- *   «يا كائني» with the screen off — no network, no key, no model download
+ *   «يا كائني» plus one user-chosen phrase (any word he names and
+ *   enrolls; «يا كو» is only the default example), with the phone open
+ *   in any app or locked with the screen off — no network, no key
  * - Android SpeechRecognizer (ar-EG) for command listening after waking,
  *   and as a screen-on fallback wake path before enrollment
  * - Zero-cost by default: local replies first, device TextToSpeech for voice,
@@ -80,6 +85,32 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
     private lateinit var settingsRepo: SettingsRepository
     private lateinit var powerManager: PowerManager
+    private lateinit var audioManager: AudioManager
+    // True while another app is recording or a call is active: Kaeni
+    // pauses wake listening instead of fighting for the microphone,
+    // and resumes by itself when the mic is free again.
+    @Volatile private var micBusyByOther = false
+    private var micRecheckRunnable: Runnable? = null
+    private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
+        override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
+            val otherRecording = configs.any { it.clientUid != android.os.Process.myUid() }
+            if (otherRecording != micBusyByOther) {
+                micBusyByOther = otherRecording
+                mainHandler.post {
+                    if (isDestroyed) return@post
+                    if (micBusyByOther) {
+                        wakeEngine?.stop()
+                        if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
+                            stopRecognitionInternal()
+                        }
+                        KaeniStateHolder.update { it.copy(isWakeListening = false) }
+                    } else {
+                        maybeScheduleWakeWord()
+                    }
+                }
+            }
+        }
+    }
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeEngine: WakeWordEngine? = null
@@ -249,6 +280,11 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         super.onCreate()
         settingsRepo = SettingsRepository.getInstance(this)
         powerManager = getSystemService(POWER_SERVICE) as PowerManager
+        audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        try {
+            audioManager.registerAudioRecordingCallback(recordingCallback, mainHandler)
+        } catch (_: Exception) {
+        }
         setupWakeLocks()
         initTts()
         observeSettings()
@@ -260,9 +296,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             )
         }
         syncWakeWordCpuLock()
-        KaeniStateHolder.update {
-            it.copy(wakeTemplateCount = wakeEngine().templateCount)
-        }
+        publishWakeCounts()
         maybeScheduleWakeWord()
         try {
             registerReceiver(screenStateReceiver, IntentFilter().apply {
@@ -292,8 +326,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 syncWakeWordCpuLock()
                 maybeScheduleWakeWord()
             }
-            ACTION_ENROLL_WAKE_WORD -> enrollWakeWordSample()
-            ACTION_CLEAR_WAKE_TEMPLATES -> clearWakeTemplates()
+            ACTION_ENROLL_WAKE_WORD -> enrollWakeWordSample(phraseFromIntent(intent))
+            ACTION_CLEAR_WAKE_TEMPLATES -> clearWakeTemplates(phraseFromIntent(intent))
         }
         return START_STICKY
     }
@@ -339,6 +373,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         isDestroyed = true
+        try {
+            audioManager.unregisterAudioRecordingCallback(recordingCallback)
+        } catch (_: Exception) {
+        }
+        micRecheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        micRecheckRunnable = null
         try {
             unregisterReceiver(screenStateReceiver)
         } catch (_: Exception) {
@@ -403,11 +443,13 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 val s = settingsRepo.settings.value
                 when {
                     s.wakeWordEnabled && wakeEngine().templateCount > 0 ->
-                        "بيسمع «يا كائني» على الجهاز — ناديه والموبايل مقفول"
+                        "بيسمع " + wakeEngine().enrolledPhraseNames()
+                            .joinToString(" أو ") { "«$it»" } +
+                            " على الجهاز — ناديه والموبايل مفتوح أو مقفول"
                     s.deskModeEnabled ->
                         "وضع المكتب شغال — الوش هو شاشة القفل، ناديه أو دوس عليه"
                     s.wakeWordEnabled ->
-                        "سجل صوتك من الإعدادات عشان يصحى بـ«يا كائني»"
+                        "سجل صوتك من الإعدادات عشان يصحى بـ«يا كائني» أو كلمتك"
                     else -> getString(R.string.notif_sleeping)
                 }
             }
@@ -481,6 +523,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 }
                 KaeniStateHolder.update { it.copy(activeVoiceEngineLabel = engineLabel) }
                 wakeEngine().setSensitivity(s.wakeSensitivity)
+                wakeEngine().setCustomPhraseName(s.customWakePhraseName)
                 val wakeEnabledNow = s.wakeWordEnabled || s.deskModeEnabled
                 if (wakeEnabledNow != lastWakeEnabled) {
                     lastWakeEnabled = wakeEnabledNow
@@ -544,10 +587,28 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    /**
+     * Bring the face to the front on a wake call, wherever the user is:
+     * screen off / locked (turn screen on, show over the lock) or phone
+     * open inside another app or on the home screen (direct launch,
+     * allowed by the overlay permission). Without this, «يا كو» while
+     * using another app would listen invisibly in the background.
+     */
     @Suppress("DEPRECATION")
     private fun wakeScreenIfLocked() {
         if (!settingsRepo.settings.value.wakeScreenOnCall) return
-        if (powerManager.isInteractive) return
+        if (powerManager.isInteractive) {
+            try {
+                val launch = Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                startActivity(launch)
+            } catch (_: Exception) {
+            }
+            return
+        }
         try {
             if (screenWakeLock == null) {
                 screenWakeLock = powerManager.newWakeLock(
@@ -926,6 +987,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 showError("خدمة التعرف على الصوت مش متاحة على الجهاز ده.")
                 return@post
             }
+            if (isMicBusyForCallOrRecording()) {
+                // Never fight a call or another app's recording for the
+                // mic; stay asleep and resume listening when it frees.
+                KaeniStateHolder.update {
+                    it.copy(wakeEngineStatus = "الميكروفون مشغول بمكالمة أو تسجيل تاني، هيرجع يسمع لوحده")
+                }
+                goToSleep(clearError = true)
+                return@post
+            }
 
             cancelScheduledRunnables()
             wakeEngine?.stop()
@@ -1167,18 +1237,38 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                     KaeniStateHolder.update {
                         it.copy(
                             wakeEngineStatus = status,
-                            wakeTemplateCount = wakeEngine?.templateCount ?: it.wakeTemplateCount
+                            wakeTemplateCount = wakeEngine?.templateCount(WakePhrase.KAENI)
+                                ?: it.wakeTemplateCount,
+                            wakeCustomTemplateCount = wakeEngine?.templateCount(WakePhrase.CUSTOM)
+                                ?: it.wakeCustomTemplateCount
                         )
                     }
                 }
             }
         ).also { engine ->
             engine.setSensitivity(settingsRepo.settings.value.wakeSensitivity)
+            engine.setCustomPhraseName(settingsRepo.settings.value.customWakePhraseName)
             wakeEngine = engine
         }
     }
 
-    private fun enrollWakeWordSample() {
+    private fun phraseFromIntent(intent: Intent?): WakePhrase =
+        if (intent?.getStringExtra(EXTRA_WAKE_PHRASE) == WakePhrase.CUSTOM.name) {
+            WakePhrase.CUSTOM
+        } else {
+            WakePhrase.KAENI
+        }
+
+    private fun publishWakeCounts() {
+        KaeniStateHolder.update {
+            it.copy(
+                wakeTemplateCount = wakeEngine().templateCount(WakePhrase.KAENI),
+                wakeCustomTemplateCount = wakeEngine().templateCount(WakePhrase.CUSTOM)
+            )
+        }
+    }
+
+    private fun enrollWakeWordSample(phrase: WakePhrase) {
         if (!hasMicPermission()) {
             KaeniStateHolder.update {
                 it.copy(wakeEnrollmentMessage = "اسمح بصلاحية الميكروفون الأول")
@@ -1186,6 +1276,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             return
         }
         if (KaeniStateHolder.uiState.value.isEnrollingWakeWord) return
+        val phraseName = wakeEngine().phraseName(phrase)
         cancelScheduledRunnables()
         activeAiJob?.cancel()
         activeTtsJob?.cancel()
@@ -1196,19 +1287,22 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         KaeniStateHolder.update {
             it.copy(
                 isEnrollingWakeWord = true,
-                wakeEnrollmentMessage = "قول «يا كائني» دلوقتي بصوتك الطبيعي…",
+                wakeEnrollingPhraseName = phraseName,
+                wakeEnrollmentMessage = "قول «$phraseName» دلوقتي بصوتك الطبيعي…",
                 isWakeListening = false
             )
         }
         serviceScope.launch(Dispatchers.IO) {
-            val message = wakeEngine().enrollOne()
+            val message = wakeEngine().enrollOne(phrase)
             mainHandler.post {
                 if (isDestroyed) return@post
                 KaeniStateHolder.update {
                     it.copy(
                         isEnrollingWakeWord = false,
+                        wakeEnrollingPhraseName = "",
                         wakeEnrollmentMessage = message,
-                        wakeTemplateCount = wakeEngine().templateCount
+                        wakeTemplateCount = wakeEngine().templateCount(WakePhrase.KAENI),
+                        wakeCustomTemplateCount = wakeEngine().templateCount(WakePhrase.CUSTOM)
                     )
                 }
                 updateNotification(KaeniStateHolder.uiState.value.robotState)
@@ -1217,12 +1311,13 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun clearWakeTemplates() {
-        val message = wakeEngine().clearTemplates()
+    private fun clearWakeTemplates(phrase: WakePhrase) {
+        val message = wakeEngine().clearTemplates(phrase)
         KaeniStateHolder.update {
             it.copy(
                 wakeEnrollmentMessage = message,
-                wakeTemplateCount = 0,
+                wakeTemplateCount = wakeEngine().templateCount(WakePhrase.KAENI),
+                wakeCustomTemplateCount = wakeEngine().templateCount(WakePhrase.CUSTOM),
                 isWakeListening = false
             )
         }
@@ -1237,6 +1332,26 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         val settings = settingsRepo.settings.value
         val enabled = isWakeListeningEnabled()
         val sleeping = KaeniStateHolder.uiState.value.robotState == RobotState.SLEEPING
+        if (enabled && sleeping && hasMicPermission() && isMicBusyForCallOrRecording()) {
+            // Call or another app recording: pause, don't fight for the
+            // mic, and re-check until it is free (the recording callback
+            // also resumes us the moment the other recording stops).
+            wakeEngine?.stop()
+            if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
+                stopRecognitionInternal()
+            }
+            KaeniStateHolder.update {
+                it.copy(
+                    isWakeListening = false,
+                    wakeEngineStatus = "الميكروفون مشغول بمكالمة أو تسجيل تاني، هيرجع يسمع لوحده"
+                )
+            }
+            micRecheckRunnable?.let { mainHandler.removeCallbacks(it) }
+            val recheck = Runnable { maybeScheduleWakeWord() }
+            micRecheckRunnable = recheck
+            mainHandler.postDelayed(recheck, MIC_BUSY_RECHECK_MS)
+            return
+        }
         if (!enabled || !sleeping || !hasMicPermission() ||
             KaeniStateHolder.uiState.value.isEnrollingWakeWord
         ) {
@@ -1248,8 +1363,10 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             return
         }
         // Primary path: enrolled on-device engine. It hears «يا كائني»
-        // with the screen off and the phone locked normally, which
-        // Google's SpeechRecognizer cannot do.
+        // and the user's own phrase with the phone open in any app or
+        // locked with the screen off, which Google's SpeechRecognizer
+        // cannot do. It runs whenever Kaeni is idle (SLEEPING state),
+        // regardless of which app is in front.
         if (wakeEngine().templateCount > 0) {
             if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
                 stopRecognitionInternal()
@@ -1266,7 +1383,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             KaeniStateHolder.update {
                 it.copy(
                     isWakeListening = false,
-                    wakeEngineStatus = "سجل «يا كائني» ٣ مرات من الإعدادات عشان يصحى والموبايل مقفول"
+                    wakeEngineStatus = "سجل «يا كائني» أو كلمتك ٣ مرات من الإعدادات عشان يصحى والموبايل مفتوح أو مقفول"
                 )
             }
             if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
@@ -1297,10 +1414,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun handleWakeWordCandidates(matches: List<String>) {
-        val wakeWords = settingsRepo.settings.value.wakeWords
-            .split(",", "،")
+        val wakeWords = (settingsRepo.settings.value.wakeWords
+            .split(",", "،") +
+            listOf("يا كائني", settingsRepo.settings.value.customWakePhraseName))
             .map { normalizeArabic(it) }
             .filter { it.isNotBlank() }
+            .distinct()
 
         for (candidate in matches) {
             val rawTokens = candidate.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
@@ -1464,6 +1583,16 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun isMicBusyForCallOrRecording(): Boolean {
+        if (micBusyByOther) return true
+        return try {
+            audioManager.mode == AudioManager.MODE_IN_CALL ||
+                audioManager.mode == AudioManager.MODE_IN_COMMUNICATION
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun hasMicPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
             this,
@@ -1481,6 +1610,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_SYNC_SETTINGS = "com.kaeni.assistant.action.SYNC_SETTINGS"
         const val ACTION_ENROLL_WAKE_WORD = "com.kaeni.assistant.action.ENROLL_WAKE_WORD"
         const val ACTION_CLEAR_WAKE_TEMPLATES = "com.kaeni.assistant.action.CLEAR_WAKE_TEMPLATES"
+        const val EXTRA_WAKE_PHRASE = "com.kaeni.assistant.extra.WAKE_PHRASE"
 
         private const val NOTIFICATION_ID = 1001
         // Desk mode: brief pause so the Power press finishes, then the
@@ -1491,10 +1621,14 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         private const val DESK_RELAUNCH_SUPPRESS_MS = 5 * 60_000L
         private const val MAX_HISTORY_MESSAGES = 4
         private const val DUPLICATE_UTTERANCE_MS = 5_000L
+        private const val MIC_BUSY_RECHECK_MS = 5_000L
         private const val CONVERSATION_RESET_MS = 3 * 60 * 1000L
 
-        fun sendAction(context: Context, action: String) {
+        fun sendAction(context: Context, action: String, wakePhrase: WakePhrase? = null) {
             val intent = Intent(context, KaeniService::class.java).setAction(action)
+            if (wakePhrase != null) {
+                intent.putExtra(EXTRA_WAKE_PHRASE, wakePhrase.name)
+            }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)

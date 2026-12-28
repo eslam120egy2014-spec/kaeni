@@ -18,8 +18,17 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sqrt
 
+enum class WakePhrase(val defaultName: String) {
+    KAENI("يا كائني"),
+    CUSTOM("يا كو")
+}
+
 /**
- * On-device wake-word engine for «يا كائني».
+ * On-device wake-word engine for «يا كائني» plus one user-chosen phrase
+ * (any word he names in Settings and enrolls with his own voice; «يا كو»
+ * is only the default example). Both phrases work with the phone open
+ * (in any app) or locked with the screen off, because the foreground
+ * service keeps this engine listening whenever Kaeni is idle.
  *
  * Why not Vosk / openWakeWord here?
  * - There is no small generic-Arabic Vosk model; the Arabic MGB2 model is
@@ -46,18 +55,34 @@ class WakeWordEngine(
     private val onStatus: (String) -> Unit
 ) {
     private val appContext = context.applicationContext
-    private val templateFile = File(appContext.filesDir, TEMPLATE_FILE_NAME)
+
+    private class PhraseData(
+        val file: File,
+        var templates: List<Array<FloatArray>> = emptyList(),
+        var threshold: Float = DEFAULT_THRESHOLD
+    )
+
+    private val phrases: Map<WakePhrase, PhraseData> = mapOf(
+        WakePhrase.KAENI to PhraseData(File(appContext.filesDir, TEMPLATE_FILE_NAME)),
+        WakePhrase.CUSTOM to PhraseData(File(appContext.filesDir, CUSTOM_TEMPLATE_FILE_NAME))
+    )
+    // Display name of the custom phrase (user-editable in Settings).
+    @Volatile private var customPhraseName: String = WakePhrase.CUSTOM.defaultName
 
     @Volatile private var running = false
     @Volatile private var sensitivity: Float = DEFAULT_SENSITIVITY
     private var thread: Thread? = null
     private var recorder: AudioRecord? = null
 
-    private var templates: List<Array<FloatArray>> = emptyList()
-    private var calibratedThreshold: Float = DEFAULT_THRESHOLD
     private var lastDetectionMs = 0L
 
-    val templateCount: Int get() = templates.size
+    /** Total enrolled samples across both phrases. */
+    val templateCount: Int get() = phrases.values.sumOf { it.templates.size }
+    fun templateCount(phrase: WakePhrase): Int = phrases.getValue(phrase).templates.size
+    fun phraseName(phrase: WakePhrase): String =
+        if (phrase == WakePhrase.CUSTOM) customPhraseName else phrase.defaultName
+    fun enrolledPhraseNames(): List<String> =
+        WakePhrase.entries.filter { templateCount(it) > 0 }.map { phraseName(it) }
     val isRunning: Boolean get() = running
 
     init {
@@ -68,6 +93,10 @@ class WakeWordEngine(
         sensitivity = value.coerceIn(0f, 1f)
     }
 
+    fun setCustomPhraseName(name: String) {
+        customPhraseName = name.trim().ifBlank { WakePhrase.CUSTOM.defaultName }
+    }
+
     fun reloadTemplates() {
         loadTemplates()
     }
@@ -75,8 +104,8 @@ class WakeWordEngine(
     @Synchronized
     fun start() {
         if (running) return
-        if (templates.isEmpty()) {
-            onStatus("محتاج تسجل «يا كائني» ٣ مرات من الإعدادات الأول")
+        if (templateCount == 0) {
+            onStatus("محتاج تسجل «يا كائني» أو كلمتك ٣ مرات من الإعدادات الأول")
             return
         }
         running = true
@@ -84,7 +113,10 @@ class WakeWordEngine(
             isDaemon = true
             start()
         }
-        onStatus("بيسمع «يا كائني» على الجهاز")
+        onStatus(
+            "بيسمع " + enrolledPhraseNames().joinToString(" أو ") { "«$it»" } +
+                " على الجهاز، والموبايل مفتوح أو مقفول"
+        )
     }
 
     @Synchronized
@@ -109,38 +141,42 @@ class WakeWordEngine(
     }
 
     /**
-     * Record one enrollment sample of «يا كائني» (blocking; call off the
+     * Record one enrollment sample of [phrase] (blocking; call off the
      * main thread). Detection must be stopped first so the mic is free.
      * Returns a user-facing Arabic message.
      */
-    fun enrollOne(): String {
+    fun enrollOne(phrase: WakePhrase): String {
+        val name = phraseName(phrase)
         stop()
         val pcm = captureSpeechSegment(timeoutMs = ENROLL_TIMEOUT_MS)
-            ?: return "مسمعتش حاجة واضحة، قرب من الموبايل وقول «يا كائني» تاني"
+            ?: return "مسمعتش حاجة واضحة، قرب من الموبايل وقول «$name» تاني"
         val features = Mfcc.extract(pcm)
         if (features.size < MIN_FEATURE_FRAMES) {
-            return "الصوت قصير قوي، قول «يا كائني» بوضوح وبهدوء"
+            return "الصوت قصير قوي، قول «$name» بوضوح وبهدوء"
         }
-        val updated = (templates + listOf(features)).takeLast(MAX_TEMPLATES)
-        templates = updated
-        calibratedThreshold = calibrateThreshold(updated)
-        saveTemplates()
+        val data = phrases.getValue(phrase)
+        val updated = (data.templates + listOf(features)).takeLast(MAX_TEMPLATES)
+        data.templates = updated
+        data.threshold = calibrateThreshold(updated)
+        saveTemplates(data)
         return if (updated.size < RECOMMENDED_TEMPLATES) {
-            "اتسجلت عينة ${updated.size} من $RECOMMENDED_TEMPLATES، سجل تاني بنفس صوتك الطبيعي"
+            "اتسجلت عينة ${updated.size} من $RECOMMENDED_TEMPLATES لـ«$name»، سجل تاني بنفس صوتك الطبيعي"
         } else {
-            "تمام، كائني اتعلم صوتك (${updated.size} عينات). اقفل الموبايل وناديه «يا كائني»"
+            "تمام، كائني اتعلم «$name» بصوتك (${updated.size} عينات). ناديه بيها والموبايل مفتوح أو مقفول"
         }
     }
 
-    fun clearTemplates(): String {
+    fun clearTemplates(phrase: WakePhrase): String {
+        val name = phraseName(phrase)
         stop()
-        templates = emptyList()
-        calibratedThreshold = DEFAULT_THRESHOLD
+        val data = phrases.getValue(phrase)
+        data.templates = emptyList()
+        data.threshold = DEFAULT_THRESHOLD
         try {
-            if (templateFile.exists()) templateFile.delete()
+            if (data.file.exists()) data.file.delete()
         } catch (_: Exception) {
         }
-        return "اتمسحت عينات صوتك، سجل «يا كائني» ٣ مرات من جديد"
+        return "اتمسحت عينات «$name»، سجلها ٣ مرات من جديد لو عايزها"
     }
 
     // ---- Detection loop ----
@@ -163,12 +199,25 @@ class WakeWordEngine(
         }
     }
 
-    private fun matchesWakeWord(features: Array<FloatArray>): Boolean {
+    private fun matchesWakeWord(features: Array<FloatArray>): Boolean =
+        WakePhrase.entries.any { matchesPhrase(features, it) }
+
+    private fun matchesPhrase(features: Array<FloatArray>, phrase: WakePhrase): Boolean {
+        val data = phrases.getValue(phrase)
+        if (data.templates.isEmpty()) return false
         // Higher sensitivity slider = more forgiving distance threshold.
-        val threshold = calibratedThreshold * (0.85f + sensitivity * 0.30f)
+        // A short custom phrase (like «يا كو») sounds like ordinary
+        // speech far more often, so its threshold is tightened on top
+        // of the slider; the slider still moves both phrases together.
+        val strictness = if (phrase == WakePhrase.CUSTOM && isShortPhrase(customPhraseName)) {
+            SHORT_PHRASE_STRICTNESS
+        } else {
+            1f
+        }
+        val threshold = data.threshold * (0.85f + sensitivity * 0.30f) * strictness
         var hits = 0
         var best = Float.MAX_VALUE
-        for (template in templates) {
+        for (template in data.templates) {
             val ratio = features.size.toFloat() / template.size.toFloat()
             if (ratio < 0.5f || ratio > 2.0f) continue
             val distance = Dtw.distance(features, template)
@@ -178,8 +227,11 @@ class WakeWordEngine(
         // With several enrolled samples, require agreement from at least
         // two of them; this is the main false-trigger guard against TV
         // or other people talking near the phone.
-        return if (templates.size >= 3) hits >= 2 else best <= threshold
+        return if (data.templates.size >= 3) hits >= 2 else best <= threshold
     }
+
+    private fun isShortPhrase(name: String): Boolean =
+        name.replace(" ", "").length <= SHORT_PHRASE_MAX_CHARS
 
     private fun calibrateThreshold(samples: List<Array<FloatArray>>): Float {
         if (samples.size < 2) return DEFAULT_THRESHOLD
@@ -294,13 +346,17 @@ class WakeWordEngine(
     // ---- Template storage (on-device only) ----
 
     private fun loadTemplates() {
-        templates = emptyList()
-        calibratedThreshold = DEFAULT_THRESHOLD
-        if (!templateFile.exists()) return
+        for (data in phrases.values) loadTemplates(data)
+    }
+
+    private fun loadTemplates(data: PhraseData) {
+        data.templates = emptyList()
+        data.threshold = DEFAULT_THRESHOLD
+        if (!data.file.exists()) return
         try {
-            DataInputStream(FileInputStream(templateFile)).use { input ->
+            DataInputStream(FileInputStream(data.file)).use { input ->
                 if (input.readInt() != TEMPLATE_MAGIC) return
-                calibratedThreshold = input.readFloat()
+                data.threshold = input.readFloat()
                     .coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
                 val count = input.readInt().coerceIn(0, MAX_TEMPLATES)
                 val loaded = mutableListOf<Array<FloatArray>>()
@@ -313,22 +369,22 @@ class WakeWordEngine(
                     }
                     loaded += template
                 }
-                templates = loaded
+                data.templates = loaded
             }
         } catch (_: Exception) {
-            templates = emptyList()
-            calibratedThreshold = DEFAULT_THRESHOLD
+            data.templates = emptyList()
+            data.threshold = DEFAULT_THRESHOLD
         }
     }
 
-    private fun saveTemplates() {
+    private fun saveTemplates(data: PhraseData) {
         try {
-            val tmp = File(appContext.filesDir, "$TEMPLATE_FILE_NAME.tmp")
+            val tmp = File(appContext.filesDir, data.file.name + ".tmp")
             DataOutputStream(FileOutputStream(tmp)).use { out ->
                 out.writeInt(TEMPLATE_MAGIC)
-                out.writeFloat(calibratedThreshold)
-                out.writeInt(templates.size)
-                for (template in templates) {
+                out.writeFloat(data.threshold)
+                out.writeInt(data.templates.size)
+                for (template in data.templates) {
                     out.writeInt(template.size)
                     out.writeInt(Mfcc.DIMENSION)
                     for (frame in template) {
@@ -336,8 +392,8 @@ class WakeWordEngine(
                     }
                 }
             }
-            if (templateFile.exists()) templateFile.delete()
-            tmp.renameTo(templateFile)
+            if (data.file.exists()) data.file.delete()
+            tmp.renameTo(data.file)
         } catch (_: Exception) {
         }
     }
@@ -346,6 +402,10 @@ class WakeWordEngine(
         const val RECOMMENDED_TEMPLATES = 3
         private const val MAX_TEMPLATES = 5
         private const val TEMPLATE_FILE_NAME = "kaeni_wake_templates.bin"
+        private const val CUSTOM_TEMPLATE_FILE_NAME = "kaeni_wake_custom_templates.bin"
+        // Short custom phrases get a tighter threshold (false-wake guard).
+        private const val SHORT_PHRASE_MAX_CHARS = 6
+        private const val SHORT_PHRASE_STRICTNESS = 0.88f
         private const val TEMPLATE_MAGIC = 0x4B41454E // "KAEN"
         private const val SAMPLE_RATE = 16_000
         private const val CHUNK_SAMPLES = 320 // 20 ms
