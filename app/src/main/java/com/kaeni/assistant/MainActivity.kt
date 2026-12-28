@@ -227,25 +227,6 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onOpenSettings = { showSettings = true },
-                            onToggleDeskMode = {
-                                val next = !settings.deskModeEnabled
-                                settingsRepo.update {
-                                    it.copy(
-                                        deskModeEnabled = next,
-                                        serviceEnabledByUser = true
-                                    )
-                                }
-                                if (hasMicPermission) {
-                                    KaeniService.sendAction(
-                                        this@MainActivity,
-                                        KaeniService.ACTION_SYNC_SETTINGS
-                                    )
-                                } else {
-                                    permissionLauncher.launch(
-                                        arrayOf(Manifest.permission.RECORD_AUDIO)
-                                    )
-                                }
-                            },
                             onRequestMicPermission = {
                                 permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                             }

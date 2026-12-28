@@ -52,6 +52,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,6 +74,7 @@ import androidx.compose.ui.unit.sp
 import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.AiResult
 import com.kaeni.assistant.ai.ModelsResult
+import com.kaeni.assistant.ai.UsageCounter
 import com.kaeni.assistant.model.AiProvider
 import com.kaeni.assistant.model.GeminiVoicePresets
 import com.kaeni.assistant.model.KaeniSettings
@@ -125,6 +127,8 @@ fun SettingsScreen(
     var apiTestMessage by remember { mutableStateOf<String?>(null) }
     var apiTestOk by remember { mutableStateOf(false) }
     var historyClearedFlag by remember { mutableStateOf(false) }
+    var usageCounts by remember { mutableStateOf(UsageCounter.todayCounts()) }
+    LaunchedEffect(Unit) { usageCounts = UsageCounter.todayCounts() }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Column(
@@ -378,6 +382,7 @@ fun SettingsScreen(
                                         }
                                     }
                                     isTestingApi = false
+                                    usageCounts = UsageCounter.todayCounts()
                                 }
                             },
                             enabled = !isTestingApi,
@@ -524,6 +529,59 @@ fun SettingsScreen(
                         colors = kaeniTextFieldColors(accentColor),
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+
+                // 1c. Today's request counter: see the burn, don't guess it
+                SettingsCard(title = "عدّاد طلبات النهاردة") {
+                    Text(
+                        text = "كام طلب راح فعلاً لكل مزود النهاردة. الكلام اليومي (تحية، ساعة، بطارية، فتح تطبيق...) بيرد من الجهاز ومبيتحسبش هنا. لو رقم بيزيد بسرعة، يبقى أسئلة كتير بتروح للمخ أو صوت Gemini شغال.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                    UsageCounter.KNOWN_PROVIDERS.forEach { providerName ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = providerName,
+                                color = TextPrimary,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = "${usageCounts[providerName] ?: 0} طلب",
+                                color = if ((usageCounts[providerName] ?: 0) > 0) {
+                                    accentColor
+                                } else {
+                                    TextSecondary
+                                },
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { usageCounts = UsageCounter.todayCounts() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("تحديث العدّاد")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                UsageCounter.resetToday()
+                                usageCounts = UsageCounter.todayCounts()
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("تصفير عدّاد النهاردة")
+                        }
+                    }
                 }
 
                 // 2. Wake & Service options

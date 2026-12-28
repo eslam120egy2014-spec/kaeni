@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -100,6 +101,10 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
     private val conversationHistory = ArrayDeque<ChatMessage>()
     private var lastInteractionTimeMs = 0L
+    // Duplicate-utterance guard: recognizer echoes / false wakes must
+    // not send the same sentence to the brain twice.
+    private var lastUtteranceText = ""
+    private var lastUtteranceAtMs = 0L
 
     // Desk-mode relaunch bookkeeping: when we last brought the face back
     // over the lock, and until when to stay out of the way if the user
@@ -1247,6 +1252,14 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private fun processUserUtterance(userText: String) {
         wakeEngine?.stop()
         val now = System.currentTimeMillis()
+        if (userText.trim() == lastUtteranceText &&
+            now - lastUtteranceAtMs < DUPLICATE_UTTERANCE_MS
+        ) {
+            goToSleep(clearError = true)
+            return
+        }
+        lastUtteranceText = userText.trim()
+        lastUtteranceAtMs = now
         if (now - lastInteractionTimeMs > CONVERSATION_RESET_MS) {
             conversationHistory.clear()
         }
@@ -1263,15 +1276,13 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
         val settings = settingsRepo.settings.value
 
-        // Zero-cost first: time/date/greeting/joke/timer/alarm are answered
-        // on-device instantly, without touching any API quota.
-        val local = LocalReplies.tryLocalReply(userText)
+        // Zero-cost first: everyday talk is answered on-device
+        // instantly, without touching any API quota. Local exchanges
+        // are NOT added to conversation history: they only inflated
+        // the next brain request's input tokens.
+        val (batteryPercent, isCharging) = batteryState()
+        val local = LocalReplies.tryLocalReply(userText, batteryPercent, isCharging)
         if (local != null) {
-            conversationHistory.addLast(ChatMessage("user", userText))
-            conversationHistory.addLast(ChatMessage("assistant", local.reply))
-            while (conversationHistory.size > MAX_HISTORY_MESSAGES) {
-                conversationHistory.removeFirst()
-            }
             KaeniStateHolder.update { it.copy(lastReplyText = local.reply) }
             speak(local.reply)
             val localAction = local.action
@@ -1315,6 +1326,19 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun batteryState(): Pair<Int?, Boolean> {
+        val intent = registerReceiver(
+            null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        ) ?: return null to false
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        val percent = if (level >= 0 && scale > 0) level * 100 / scale else null
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+        return percent to charging
+    }
+
     private fun executePendingAction(action: PhoneAction) {
         when (val res = PhoneActionExecutor.execute(this, action)) {
             is ActionResult.Executed -> {
@@ -1353,7 +1377,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         private const val DESK_RELAUNCH_DELAY_MS = 600L
         private const val DESK_RELAUNCH_ESCAPE_WINDOW_MS = 4_000L
         private const val DESK_RELAUNCH_SUPPRESS_MS = 5 * 60_000L
-        private const val MAX_HISTORY_MESSAGES = 6
+        private const val MAX_HISTORY_MESSAGES = 4
+        private const val DUPLICATE_UTTERANCE_MS = 5_000L
         private const val CONVERSATION_RESET_MS = 3 * 60 * 1000L
 
         fun sendAction(context: Context, action: String) {

@@ -41,9 +41,13 @@ object AiClient {
     private const val CONNECT_TIMEOUT_MS = 12_000
     private const val READ_TIMEOUT_MS = 28_000
 
-    // Zero-cost tuning: short spoken replies, short sent history.
-    private const val MAX_OUTPUT_TOKENS = 256
-    private const val MAX_HISTORY_SENT = 6
+    // Zero-cost tuning: short spoken replies, tiny sent history.
+    // A 1-2 sentence Egyptian reply + optional action tag fits in 160.
+    private const val MAX_OUTPUT_TOKENS = 160
+    // Only the last exchange, truncated: history was quietly burning
+    // input tokens on every single request.
+    private const val MAX_HISTORY_SENT = 2
+    private const val MAX_HISTORY_CHARS = 160
 
     fun sanitizeApiKey(raw: String): String {
         return raw
@@ -104,7 +108,8 @@ object AiClient {
     suspend fun ask(
         settings: KaeniSettings,
         history: List<ChatMessage>,
-        userPrompt: String
+        userPrompt: String,
+        reportErrors: Boolean = false
     ): AiResult = withContext(Dispatchers.IO) {
         val chain = brainChain(settings)
         if (chain.isEmpty()) {
@@ -114,11 +119,17 @@ object AiClient {
         }
 
         // Short context = fewer tokens burned on every single request.
-        val recentHistory = history.takeLast(MAX_HISTORY_SENT)
+        val recentHistory = history.takeLast(MAX_HISTORY_SENT).map {
+            it.copy(content = it.content.take(MAX_HISTORY_CHARS))
+        }
 
         var lastError: AiResult.Error? = null
+        var sawLimit = false
+        // Each provider is tried exactly once. No retry on the same
+        // provider: a failed/limited key only burns more quota.
         for (target in chain) {
             try {
+                UsageCounter.record(counterName(target))
                 val raw = when (target.provider) {
                     AiProvider.GEMINI -> callGemini(settings, target, recentHistory, userPrompt)
                     AiProvider.OPENAI_COMPATIBLE -> callOpenAiCompatible(settings, target, recentHistory, userPrompt)
@@ -142,7 +153,8 @@ object AiClient {
                 lastError = AiResult.Error("النموذج أخد وقت طويل في الرد، جرب تاني.")
             } catch (e: HttpStatusException) {
                 // 429 (limit), 5xx (overload), even a bad key/model on one
-                // provider: fall through to the next free brain.
+                // provider: fall through to the next free brain, once.
+                if (e.code == 429) sawLimit = true
                 lastError = AiResult.Error(mapHttpError(e.code, e.body))
             } catch (e: EmptyResponseException) {
                 lastError = AiResult.Error(e.userMessage)
@@ -150,14 +162,35 @@ object AiClient {
                 lastError = AiResult.Error("حصلت مشكلة في الاتصال: ${e.localizedMessage ?: "خطأ غير معروف"}")
             }
         }
-        lastError ?: AiResult.Error("كل المزودين مش بيردوا دلوقتي، جرب بعد شوية.")
+        if (reportErrors) {
+            // Settings «اختبار الاتصال» must show the real error.
+            return@withContext lastError
+                ?: AiResult.Error("كل المزودين مش بيردوا دلوقتي، جرب بعد شوية.")
+        }
+        // Every key exhausted/failed: answer with a canned Egyptian
+        // sentence instead of a technical error the user can't act on.
+        AiResult.Success(
+            if (sawLimit) {
+                "أنا تعبت شوية وخلصت طاقتي النهاردة يا صاحبي، جربني بعد شوية."
+            } else {
+                "دماغي مش راضية تشتغل دلوقتي يا صاحبي، جربني كمان شوية."
+            }
+        )
+    }
+
+    private fun counterName(target: BrainTarget): String = when {
+        target.name == "Groq" -> UsageCounter.PROVIDER_GROQ
+        target.name == "OpenRouter" -> UsageCounter.PROVIDER_OPENROUTER
+        target.provider == AiProvider.GEMINI -> UsageCounter.PROVIDER_GEMINI
+        else -> UsageCounter.PROVIDER_OPENAI
     }
 
     suspend fun testConnection(settings: KaeniSettings): AiResult {
         return ask(
             settings = settings,
             history = emptyList(),
-            userPrompt = "قولي أهلاً بالعامية المصرية في جملة قصيرة جداً."
+            userPrompt = "قولي أهلاً بالعامية المصرية في جملة قصيرة جداً.",
+            reportErrors = true
         )
     }
 
@@ -226,6 +259,7 @@ object AiClient {
         }
 
         try {
+            UsageCounter.record(UsageCounter.PROVIDER_GEMINI_TTS)
             val responseText = postJson(
                 urlStr = endpoint,
                 headers = mapOf("x-goog-api-key" to key),
@@ -275,6 +309,7 @@ object AiClient {
         val base = settings.baseUrl.trimEnd('/').ifBlank { AiProvider.GEMINI.defaultBaseUrl }
         val endpoint = "$base/v1beta/models?pageSize=100"
         try {
+            UsageCounter.record(UsageCounter.PROVIDER_GEMINI)
             val text = getJson(endpoint, mapOf("x-goog-api-key" to key))
             val arr = JSONObject(text).optJSONArray("models") ?: JSONArray()
             val list = mutableListOf<String>()
@@ -357,7 +392,7 @@ object AiClient {
                 .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
         )
 
-        val effectiveSystem = buildEffectiveSystemPrompt(settings)
+        val effectiveSystem = buildEffectiveSystemPrompt(settings, userPrompt)
         val body = JSONObject().apply {
             if (effectiveSystem.isNotBlank()) {
                 put(
@@ -427,7 +462,7 @@ object AiClient {
         val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
         val model = target.modelName.trim().ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultModel }
 
-        val effectiveSystem = buildEffectiveSystemPrompt(settings)
+        val effectiveSystem = buildEffectiveSystemPrompt(settings, userPrompt)
         val messages = JSONArray()
         if (effectiveSystem.isNotBlank()) {
             messages.put(
@@ -565,29 +600,48 @@ object AiClient {
         }
     }
 
-    private fun buildEffectiveSystemPrompt(settings: KaeniSettings): String {
-        // Always enforced, even with a custom persona: short replies keep
-        // free-tier quotas alive and sound natural when spoken.
-        val brevity = "رد دايماً بجملة أو اتنين بالكتير بالعامية المصرية، من غير قوائم أو تنسيق."
-        val base = settings.systemPrompt.trim()
-        val withBrevity = if (base.isNotBlank()) "$base\n$brevity" else brevity
-        if (!settings.phoneActionsEnabled) return withBrevity
-        val actionsDoc = """
-            
-            قدرتك على تنفيذ أوامر على الموبايل:
-            لو المستخدم طلب منك تنفيذ أمر حقيقي على الموبايل، اكتب ردك المصري القصير الطبيعي، وفي آخر السطر ضيف تاج واحد فقط بالشكل ده بالظبط (من غير أي شرح عنه، لأنه بيتمسح قبل النطق):
-            - فتح أي برنامج: [[ACTION:{"type":"OPEN_APP","app":"اسم البرنامج"}]]
-            - فتح الخريطة على عنوان: [[ACTION:{"type":"OPEN_MAP","query":"العنوان أو المكان","navigate":false}]] (خلي navigate=true لو قال وديني أو اتجاهات أو طريق)
-            - فتح أوبر على وجهة: [[ACTION:{"type":"OPEN_UBER","destination":"اسم الوجهة أو فاضي لو بس فتح أوبر"}]]
-            - ضبط منبّه: [[ACTION:{"type":"SET_ALARM","hour":7,"minute":30,"label":"اختياري"}]] (hour من 0 إلى 23)
-            - ضبط تايمر: [[ACTION:{"type":"SET_TIMER","seconds":600,"label":"اختياري"}]]
-            - بحث أو تشغيل على يوتيوب: [[ACTION:{"type":"YOUTUBE_SEARCH","query":"كلمة البحث"}]]
-            - بحث على جوجل: [[ACTION:{"type":"WEB_SEARCH","query":"كلمة البحث"}]]
-            - فتح شاشة الاتصال برقم: [[ACTION:{"type":"DIAL_NUMBER","phone":"الرقم"}]]
-            - فتح محادثة واتساب: [[ACTION:{"type":"OPEN_WHATSAPP","phone":"الرقم إن وجد","text":"نص الرسالة إن وجد"}]]
-            مهم: متضيفش تاج [[ACTION:...]] إلا لو المستخدم فعلاً طلب تنفيذ أمر على الموبايل.
-        """.trimIndent()
-        return "$withBrevity\n$actionsDoc"
+    /**
+     * Short system prompt on purpose: the old persona + full actions
+     * manual rode along on EVERY request and burned input tokens even
+     * for «ازيك». The actions doc is now compact and only sent when
+     * the utterance actually looks like a phone command.
+     */
+    private fun buildEffectiveSystemPrompt(
+        settings: KaeniSettings,
+        userPrompt: String
+    ): String {
+        // A custom persona the user wrote himself is respected
+        // (truncated); the long default persona is not sent anymore.
+        val custom = settings.systemPrompt.trim()
+        val base = if (custom.isNotBlank() &&
+            custom != KaeniSettings.DEFAULT_SYSTEM_PROMPT.trim()
+        ) {
+            custom.take(300) +
+                "\nرد بجملة أو اتنين بالكتير بالعامية المصرية، من غير تنسيق."
+        } else {
+            "انت كائني، روبوت صغير على مكتب صاحبك. " +
+                "رد بجملة أو اتنين بالكتير بالعامية المصرية الطبيعية، " +
+                "من غير تنسيق أو قوائم أو إيموجي، لأن ردك بيتقال بصوت."
+        }
+        if (!settings.phoneActionsEnabled || !looksLikePhoneCommand(userPrompt)) {
+            return base
+        }
+        val actionsDoc = "لو طلب تنفيذ أمر على الموبايل، ردك القصير وبعده تاج واحد: " +
+            "[[ACTION:{\"type\":\"OPEN_APP\",\"app\":\"اسم البرنامج\"}]] أو " +
+            "OPEN_MAP مع query وnavigate، أو OPEN_UBER مع destination، أو " +
+            "SET_ALARM مع hour وminute، أو SET_TIMER مع seconds، أو " +
+            "YOUTUBE_SEARCH أو WEB_SEARCH مع query، أو DIAL_NUMBER مع phone، أو " +
+            "OPEN_WHATSAPP مع phone وtext. متضيفش تاج إلا لو طلب تنفيذ فعلاً."
+        return "$base\n$actionsDoc"
+    }
+
+    private fun looksLikePhoneCommand(userPrompt: String): Boolean {
+        val p = userPrompt
+        return listOf(
+            "افتح", "شغل", "وديني", "وصلني", "اتصل", "كلم", "واتساب",
+            "يوتيوب", "خريطة", "خريطه", "أوبر", "اوبر", "منبه", "تايمر",
+            "دور على", "دور علي", "ابحث", "روح بيا", "عايز أروح", "عايز اروح"
+        ).any { p.contains(it) }
     }
 
     /**
