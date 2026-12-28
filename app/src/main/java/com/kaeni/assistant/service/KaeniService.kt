@@ -38,6 +38,8 @@ import com.kaeni.assistant.actions.PhoneActionExecutor
 import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.AiResult
 import com.kaeni.assistant.ai.LocalReplies
+import com.kaeni.assistant.ai.EdgeTtsClient
+import com.kaeni.assistant.ai.EdgeTtsResult
 import com.kaeni.assistant.ai.TtsAudioResult
 import com.kaeni.assistant.data.KaeniStateHolder
 import com.kaeni.assistant.data.SettingsRepository
@@ -51,6 +53,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.io.File
@@ -470,10 +473,11 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             var lastWakeEnabled = isWakeListeningEnabled()
             settingsRepo.settings.collectLatest { s ->
                 applyTtsSettings(s)
-                val engineLabel = if (s.useGeminiTts && s.provider == AiProvider.GEMINI) {
-                    "Gemini مصري (${s.geminiTtsVoice})"
-                } else {
-                    "صوت الجهاز"
+                val engineLabel = when {
+                    s.useGeminiTts && s.provider == AiProvider.GEMINI ->
+                        "Gemini مصري (${s.geminiTtsVoice})"
+                    s.useEdgeTts -> "مصري مجاني (${edgeVoiceLabel(s.edgeVoice)})"
+                    else -> "صوت الجهاز"
                 }
                 KaeniStateHolder.update { it.copy(activeVoiceEngineLabel = engineLabel) }
                 wakeEngine().setSensitivity(s.wakeSensitivity)
@@ -616,6 +620,35 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             }
         }
 
+        // Pick the best Arabic voice the phone actually has: Egyptian
+        // locale first, then any Arabic, higher quality wins, and skip
+        // voices that still need downloading.
+        var chosenVoiceLabel = ""
+        try {
+            val arabicVoices = engine.voices.orEmpty().filter { voice ->
+                voice.locale.language == "ar" &&
+                    !voice.features.orEmpty()
+                        .contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+            }
+            val best = arabicVoices.maxWithOrNull(
+                compareBy<android.speech.tts.Voice> { voice ->
+                    when (voice.locale.country) {
+                        "EG" -> 3
+                        "SA" -> 2
+                        else -> 1
+                    }
+                }.thenBy { it.quality }
+                    .thenBy { -it.latency }
+            )
+            if (best != null) {
+                engine.voice = best
+                chosen = best.locale
+                chosenVoiceLabel = " (${best.name})"
+            }
+        } catch (_: Exception) {
+            // Some engines throw on voices; language choice above still stands.
+        }
+
         engine.setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -658,9 +691,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         isTtsReady = true
         val label = when {
             chosen == null -> "العربية غير مثبتة بالجهاز"
-            chosen.country == "EG" -> "عربي مصري (الجهاز)"
-            chosen.country == "SA" -> "عربي فصحى (السعودية)"
-            else -> "عربي (الجهاز)"
+            chosen.country == "EG" -> "عربي مصري (الجهاز)$chosenVoiceLabel"
+            chosen.country == "SA" -> "عربي فصحى (السعودية)$chosenVoiceLabel"
+            else -> "عربي (الجهاز)$chosenVoiceLabel"
         }
         KaeniStateHolder.update { it.copy(isTtsReady = true, ttsLocaleLabel = label) }
     }
@@ -683,7 +716,11 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         tts?.stop()
 
         if (!canUseGeminiTts) {
-            speakWithDeviceTts(text)
+            if (settings.useEdgeTts) {
+                speakWithEdgeTts(text, settings, isTest)
+            } else {
+                speakWithDeviceTts(text)
+            }
             return
         }
 
@@ -692,28 +729,71 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         activeTtsJob = serviceScope.launch {
             when (val res = AiClient.synthesizeSpeech(settings, text)) {
                 is TtsAudioResult.Success -> {
-                    if (isDestroyed) return@launch
+                    if (isDestroyed || !isActive) return@launch
                     KaeniStateHolder.update {
                         it.copy(activeVoiceEngineLabel = "Gemini مصري (${settings.geminiTtsVoice})")
                     }
-                    playWavBytes(res.wavBytes)
+                    playAudioBytes(res.wavBytes, "wav")
                 }
                 is TtsAudioResult.Error -> {
                     if (isDestroyed) return@launch
                     if (isTest) {
                         KaeniStateHolder.update { it.copy(errorMessage = res.userMessage) }
                     }
-                    // Graceful fallback to device TTS so Kaeni never stays silent
+                    // Graceful fallback: free Egyptian voice, then device,
+                    // so Kaeni never stays silent.
+                    if (settings.useEdgeTts) {
+                        speakWithEdgeTts(text, settings, isTest)
+                    } else {
+                        speakWithDeviceTts(text)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun edgeVoiceLabel(voiceId: String): String = when (voiceId) {
+        "ar-EG-SalmaNeural" -> "سلمى"
+        else -> "شاكر"
+    }
+
+    private fun speakWithEdgeTts(text: String, settings: KaeniSettings, isTest: Boolean) {
+        setState(RobotState.THINKING, "بيجهز صوته…")
+        activeTtsJob = serviceScope.launch {
+            when (val res = EdgeTtsClient.synthesize(
+                text = text,
+                voice = settings.edgeVoice
+                    .ifBlank { KaeniSettings.DEFAULT_EDGE_VOICE },
+                speechRate = settings.speechRate,
+                speechPitch = settings.speechPitch,
+                cacheDir = cacheDir
+            )) {
+                is EdgeTtsResult.Success -> {
+                    if (isDestroyed || !isActive) return@launch
+                    KaeniStateHolder.update {
+                        it.copy(
+                            activeVoiceEngineLabel =
+                                "مصري مجاني (${edgeVoiceLabel(settings.edgeVoice)})"
+                        )
+                    }
+                    playAudioBytes(res.mp3Bytes, "mp3")
+                }
+                is EdgeTtsResult.Error -> {
+                    if (isDestroyed) return@launch
+                    if (isTest) {
+                        KaeniStateHolder.update { it.copy(errorMessage = res.userMessage) }
+                    }
+                    // Offline or service down: device voice, never silence.
                     speakWithDeviceTts(text)
                 }
             }
         }
     }
 
-    private fun playWavBytes(wavBytes: ByteArray) {
+    private fun playAudioBytes(audioBytes: ByteArray, extension: String) {
         try {
-            val outFile = File(cacheDir, "kaeni_reply.wav")
-            FileOutputStream(outFile).use { it.write(wavBytes) }
+            val outFile = File(cacheDir, "kaeni_reply.$extension")
+            FileOutputStream(outFile).use { it.write(audioBytes) }
 
             val player = MediaPlayer().apply {
                 setAudioAttributes(
@@ -779,10 +859,42 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
         }
         setState(RobotState.SPEAKING, "بيتكلم")
-        val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+        val result = tts?.speak(egyptianizeForDeviceVoice(text), TextToSpeech.QUEUE_FLUSH, params, utteranceId)
         if (result == TextToSpeech.ERROR) {
             scheduleReturnToSleep(extraDelayMs = 2200L)
         }
+    }
+
+    /**
+     * The device Arabic voice is usually MSA; feeding it Egyptian words
+     * makes it sound far closer to how Egyptians talk. Spoken text only,
+     * captions keep the original reply.
+     */
+    private fun egyptianizeForDeviceVoice(text: String): String {
+        var spoken = text
+        val replacements = listOf(
+            "الآن" to "دلوقتي",
+            "ماذا" to "إيه",
+            "لماذا" to "ليه",
+            "كيف" to "إزاي",
+            "أريد" to "عايز",
+            "أرغب" to "عايز",
+            "لقد" to "",
+            "سوف" to "هـ",
+            "جداً" to "أوي",
+            "جدا" to "أوي",
+            "حسناً" to "تمام",
+            "حسنا" to "تمام",
+            "شكراً لك" to "متشكر أوي",
+            "شكرا لك" to "متشكر أوي",
+            "من فضلك" to "لو سمحت",
+            "أهلاً بك" to "يا أهلاً بيك",
+            "أهلا بك" to "يا أهلاً بيك"
+        )
+        for ((from, to) in replacements) {
+            spoken = spoken.replace(Regex("(?<=^|\s)" + Regex.escape(from) + "(?=\s|$|[.!؟?،])"), to)
+        }
+        return spoken.replace(Regex("\s+"), " ").trim()
     }
 
     private fun speakTestPhrase() {

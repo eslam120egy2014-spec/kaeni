@@ -61,6 +61,10 @@ class SettingsRepository private constructor(context: Context) {
                 .orEmpty()
                 .ifBlank { KaeniSettings.DEFAULT_SYSTEM_PROMPT },
             useGeminiTts = prefs.getBoolean(KEY_USE_GEMINI_TTS, false),
+            useEdgeTts = prefs.getBoolean(KEY_USE_EDGE_TTS, true),
+            edgeVoice = prefs.getString(KEY_EDGE_VOICE, KaeniSettings.DEFAULT_EDGE_VOICE)
+                .orEmpty()
+                .ifBlank { KaeniSettings.DEFAULT_EDGE_VOICE },
             geminiTtsModel = prefs.getString(KEY_GEMINI_TTS_MODEL, KaeniSettings.DEFAULT_TTS_MODEL)
                 .orEmpty()
                 .ifBlank { KaeniSettings.DEFAULT_TTS_MODEL },
@@ -103,6 +107,8 @@ class SettingsRepository private constructor(context: Context) {
             .putString(KEY_OPENROUTER_MODEL, next.openRouterModel.trim())
             .putString(KEY_SYSTEM_PROMPT, next.systemPrompt.trim())
             .putBoolean(KEY_USE_GEMINI_TTS, next.useGeminiTts)
+            .putBoolean(KEY_USE_EDGE_TTS, next.useEdgeTts)
+            .putString(KEY_EDGE_VOICE, next.edgeVoice.trim())
             .putString(KEY_GEMINI_TTS_MODEL, next.geminiTtsModel.trim())
             .putString(KEY_GEMINI_TTS_VOICE, next.geminiTtsVoice.trim())
             .putString(KEY_GEMINI_TTS_STYLE, next.geminiTtsStyle.trim())
@@ -136,6 +142,8 @@ class SettingsRepository private constructor(context: Context) {
         private const val KEY_OPENROUTER_MODEL = "openrouter_model"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
         private const val KEY_USE_GEMINI_TTS = "use_gemini_tts"
+        private const val KEY_USE_EDGE_TTS = "use_edge_tts"
+        private const val KEY_EDGE_VOICE = "edge_voice"
         private const val KEY_TTS_DEFAULT_MIGRATED = "tts_default_migrated_v1"
         private const val KEY_GEMINI_TTS_MODEL = "gemini_tts_model"
         private const val KEY_GEMINI_TTS_VOICE = "gemini_tts_voice"

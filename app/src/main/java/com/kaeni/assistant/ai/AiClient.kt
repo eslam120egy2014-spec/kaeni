@@ -185,6 +185,74 @@ object AiClient {
         else -> UsageCounter.PROVIDER_OPENAI
     }
 
+    /** Tests the Groq fallback key alone (one tiny request, counted). */
+    suspend fun testGroq(settings: KaeniSettings): AiResult {
+        val key = sanitizeApiKey(settings.groqApiKey)
+        if (key.isEmpty()) return AiResult.Error("حط مفتاح Groq الأول وبعدين دوس اختبر.")
+        return testTarget(
+            settings,
+            BrainTarget(
+                name = "Groq",
+                provider = AiProvider.OPENAI_COMPATIBLE,
+                apiKey = key,
+                modelName = settings.groqModel.ifBlank { KaeniSettings.DEFAULT_GROQ_MODEL },
+                baseUrl = KaeniSettings.GROQ_BASE_URL
+            )
+        )
+    }
+
+    /** Tests the OpenRouter fallback key alone (one tiny request, counted). */
+    suspend fun testOpenRouter(settings: KaeniSettings): AiResult {
+        val key = sanitizeApiKey(settings.openRouterApiKey)
+        if (key.isEmpty()) return AiResult.Error("حط مفتاح OpenRouter الأول وبعدين دوس اختبر.")
+        return testTarget(
+            settings,
+            BrainTarget(
+                name = "OpenRouter",
+                provider = AiProvider.OPENAI_COMPATIBLE,
+                apiKey = key,
+                modelName = settings.openRouterModel
+                    .ifBlank { KaeniSettings.DEFAULT_OPENROUTER_MODEL },
+                baseUrl = KaeniSettings.OPENROUTER_BASE_URL
+            )
+        )
+    }
+
+    private suspend fun testTarget(
+        settings: KaeniSettings,
+        target: BrainTarget
+    ): AiResult = withContext(Dispatchers.IO) {
+        try {
+            UsageCounter.record(counterName(target))
+            val raw = callOpenAiCompatible(
+                settings, target, emptyList(),
+                "قولي أهلاً بالعامية المصرية في جملة قصيرة جداً.",
+                maxTokens = 32
+            )
+            val cleaned = cleanForSpeech(raw)
+            if (cleaned.isBlank()) {
+                AiResult.Error("${target.name} رد فاضي، راجع اسم النموذج.")
+            } else {
+                AiResult.Success(cleaned)
+            }
+        } catch (_: UnknownHostException) {
+            AiResult.Error("مفيش نت، مقدرتش أوصل لـ ${target.name}.")
+        } catch (_: SocketTimeoutException) {
+            AiResult.Error("${target.name} أخد وقت طويل في الرد، جرب تاني.")
+        } catch (e: HttpStatusException) {
+            AiResult.Error(
+                when (e.code) {
+                    401, 403 -> "مفتاح ${target.name} غلط أو مرفوض (${e.code})."
+                    429 -> "حد ${target.name} المجاني خلص دلوقتي (429)، استنى شوية."
+                    404 -> "نموذج ${target.name} ده مش موجود (404)، راجع اسمه."
+                    else -> mapHttpError(e.code, e.body)
+                }
+            )
+        } catch (e: Exception) {
+            AiResult.Error("مشكلة في اختبار ${target.name}: ${e.localizedMessage ?: "خطأ غير معروف"}")
+        }
+    }
+
     suspend fun testConnection(settings: KaeniSettings): AiResult {
         return ask(
             settings = settings,
@@ -456,7 +524,8 @@ object AiClient {
         settings: KaeniSettings,
         target: BrainTarget,
         history: List<ChatMessage>,
-        userPrompt: String
+        userPrompt: String,
+        maxTokens: Int = MAX_OUTPUT_TOKENS
     ): String {
         val base = target.baseUrl.trimEnd('/').ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl }
         val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
@@ -488,7 +557,7 @@ object AiClient {
             .put("model", model)
             .put("messages", messages)
             .put("temperature", 0.7)
-            .put("max_tokens", MAX_OUTPUT_TOKENS)
+            .put("max_tokens", maxTokens)
 
         val responseText = postJson(
             urlStr = endpoint,
@@ -591,8 +660,8 @@ object AiClient {
                     "الطلب اترفض (400)، راجع اسم النموذج أو المفتاح.$suffix"
                 }
             }
-            401 -> "مفتاح الـ API مرفوض (401). لو لسه عامله حالا في Google AI Studio استنى دقيقة وجرب تاني.$suffix"
-            403 -> "مفتاح الـ API ملهوش صلاحية (403) — اتأكد إنه متفعّل للـ Gemini API ومقيد صح.$suffix"
+            401 -> "مفتاح الـ API مرفوض (401)، غالباً غلط أو اتنسخ ناقص.$suffix"
+            403 -> "مفتاح الـ API ملهوش صلاحية (403)، اتأكد إنه مفعّل ومتقيد صح.$suffix"
             404 -> "اسم النموذج ده مش موجود (404). اضغط «جلب النماذج» واختار واحد شغال.$suffix"
             429 -> "خلصت حد الاستخدام المؤقت للمفتاح (429)، استنى شوية أو جرب نموذج تاني.$suffix"
             in 500..599 -> "سيرفر الذكاء الاصطناعي عليه ضغط دلوقتي ($code)، جرب بعد لحظة.$suffix"
@@ -617,10 +686,12 @@ object AiClient {
             custom != KaeniSettings.DEFAULT_SYSTEM_PROMPT.trim()
         ) {
             custom.take(300) +
-                "\nرد بجملة أو اتنين بالكتير بالعامية المصرية، من غير تنسيق."
+                "\nرد بجملة أو اتنين بالكتير بالعامية المصرية الطبيعية زي ما المصريين بيتكلموا في البيت: عايز، كده، دلوقتي، إيه، ليه، إزاي، مش، أوي، حاضر يا صاحبي. ممنوع الفصحى وكلمات زي الآن وماذا ولماذا وسوف ولقد وأريد، ومن غير تنسيق."
         } else {
             "انت كائني، روبوت صغير على مكتب صاحبك. " +
-                "رد بجملة أو اتنين بالكتير بالعامية المصرية الطبيعية، " +
+                "رد بجملة أو اتنين بالكتير بالعامية المصرية الطبيعية زي ما المصريين بيتكلموا في البيت: " +
+                "عايز، كده، دلوقتي، إيه، ليه، إزاي، مش، أوي، حاضر يا صاحبي. " +
+                "ممنوع الفصحى وكلمات زي الآن وماذا ولماذا وسوف ولقد وأريد. " +
                 "من غير تنسيق أو قوائم أو إيموجي، لأن ردك بيتقال بصوت."
         }
         if (!settings.phoneActionsEnabled || !looksLikePhoneCommand(userPrompt)) {

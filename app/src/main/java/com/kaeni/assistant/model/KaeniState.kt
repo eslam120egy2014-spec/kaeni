@@ -29,6 +29,17 @@ data class GeminiVoiceOption(
     val label: String
 )
 
+data class EdgeVoiceOption(
+    val id: String,
+    val label: String
+)
+
+// Free Microsoft Edge ar-EG neural voices: real Egyptian, no key, no quota.
+val EdgeVoicePresets = listOf(
+    EdgeVoiceOption("ar-EG-ShakirNeural", "شاكر — راجل مصري"),
+    EdgeVoiceOption("ar-EG-SalmaNeural", "سلمى — ست مصرية")
+)
+
 val GeminiVoicePresets = listOf(
     GeminiVoiceOption("Achird", "ودود"),
     GeminiVoiceOption("Puck", "حيوي"),
@@ -53,6 +64,10 @@ data class KaeniSettings(
     // Device TextToSpeech is the default (free, no quota). Gemini TTS is
     // opt-in only because every reply burns the Google key's free limit.
     val useGeminiTts: Boolean = false,
+    // Free Egyptian neural voice (Edge ar-EG): no key, no quota, needs
+    // internet, falls back to the device voice when offline.
+    val useEdgeTts: Boolean = true,
+    val edgeVoice: String = DEFAULT_EDGE_VOICE,
     val geminiTtsModel: String = DEFAULT_TTS_MODEL,
     val geminiTtsVoice: String = "Achird",
     val geminiTtsStyle: String = DEFAULT_TTS_STYLE,
@@ -88,6 +103,7 @@ data class KaeniSettings(
         const val OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
         const val DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 
+        const val DEFAULT_EDGE_VOICE = "ar-EG-ShakirNeural"
         const val DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts"
         const val STUDIO_TTS_MODEL = "gemini-3.8-flash-tts"
         const val DEFAULT_TTS_STYLE =

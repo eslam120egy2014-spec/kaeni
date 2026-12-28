@@ -76,6 +76,7 @@ import com.kaeni.assistant.ai.AiResult
 import com.kaeni.assistant.ai.ModelsResult
 import com.kaeni.assistant.ai.UsageCounter
 import com.kaeni.assistant.model.AiProvider
+import com.kaeni.assistant.model.EdgeVoicePresets
 import com.kaeni.assistant.model.GeminiVoicePresets
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.KaeniUiState
@@ -128,6 +129,12 @@ fun SettingsScreen(
     var apiTestOk by remember { mutableStateOf(false) }
     var historyClearedFlag by remember { mutableStateOf(false) }
     var usageCounts by remember { mutableStateOf(UsageCounter.todayCounts()) }
+    var isTestingGroq by remember { mutableStateOf(false) }
+    var groqTestMessage by remember { mutableStateOf<String?>(null) }
+    var groqTestOk by remember { mutableStateOf(false) }
+    var isTestingOpenRouter by remember { mutableStateOf(false) }
+    var openRouterTestMessage by remember { mutableStateOf<String?>(null) }
+    var openRouterTestOk by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { usageCounts = UsageCounter.todayCounts() }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -443,6 +450,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = settings.groqApiKey,
                         onValueChange = { key ->
+                            groqTestMessage = null
                             onUpdateSettings { it.copy(groqApiKey = AiClient.sanitizeApiKey(key)) }
                         },
                         label = { Text("مفتاح Groq المجاني") },
@@ -477,6 +485,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = settings.groqModel,
                         onValueChange = { model ->
+                            groqTestMessage = null
                             onUpdateSettings { it.copy(groqModel = model.trim()) }
                         },
                         label = { Text("نموذج Groq") },
@@ -485,9 +494,69 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    isTestingGroq = true
+                                    groqTestMessage = null
+                                    when (val res = AiClient.testGroq(settings)) {
+                                        is AiResult.Success -> {
+                                            groqTestOk = true
+                                            groqTestMessage = "Groq شغال تمام! رده: \"${res.reply}\""
+                                        }
+                                        is AiResult.Error -> {
+                                            groqTestOk = false
+                                            groqTestMessage = res.userMessage
+                                        }
+                                    }
+                                    isTestingGroq = false
+                                    usageCounts = UsageCounter.todayCounts()
+                                }
+                            },
+                            enabled = !isTestingGroq,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = accentColor),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+                        ) {
+                            if (isTestingGroq) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = accentColor
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+                            Text("اختبر Groq")
+                        }
+                        Text(
+                            text = "بيبعت طلب صغير واحد وبيتحسب في العدّاد",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    groqTestMessage?.let { msg ->
+                        Text(
+                            text = msg,
+                            color = if (groqTestOk) accentColor else ErrorAmber,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background((if (groqTestOk) accentColor else ErrorAmber).copy(alpha = 0.10f))
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                        )
+                    }
+
                     OutlinedTextField(
                         value = settings.openRouterApiKey,
                         onValueChange = { key ->
+                            openRouterTestMessage = null
                             onUpdateSettings { it.copy(openRouterApiKey = AiClient.sanitizeApiKey(key)) }
                         },
                         label = { Text("مفتاح OpenRouter المجاني") },
@@ -522,6 +591,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = settings.openRouterModel,
                         onValueChange = { model ->
+                            openRouterTestMessage = null
                             onUpdateSettings { it.copy(openRouterModel = model.trim()) }
                         },
                         label = { Text("نموذج OpenRouter") },
@@ -529,6 +599,64 @@ fun SettingsScreen(
                         colors = kaeniTextFieldColors(accentColor),
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    isTestingOpenRouter = true
+                                    openRouterTestMessage = null
+                                    when (val res = AiClient.testOpenRouter(settings)) {
+                                        is AiResult.Success -> {
+                                            openRouterTestOk = true
+                                            openRouterTestMessage = "OpenRouter شغال تمام! رده: \"${res.reply}\""
+                                        }
+                                        is AiResult.Error -> {
+                                            openRouterTestOk = false
+                                            openRouterTestMessage = res.userMessage
+                                        }
+                                    }
+                                    isTestingOpenRouter = false
+                                    usageCounts = UsageCounter.todayCounts()
+                                }
+                            },
+                            enabled = !isTestingOpenRouter,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = accentColor),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+                        ) {
+                            if (isTestingOpenRouter) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = accentColor
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+                            Text("اختبر OpenRouter")
+                        }
+                        Text(
+                            text = "بيبعت طلب صغير واحد وبيتحسب في العدّاد",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    openRouterTestMessage?.let { msg ->
+                        Text(
+                            text = msg,
+                            color = if (openRouterTestOk) accentColor else ErrorAmber,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background((if (openRouterTestOk) accentColor else ErrorAmber).copy(alpha = 0.10f))
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                        )
+                    }
                 }
 
                 // 1c. Today's request counter: see the burn, don't guess it
@@ -861,6 +989,63 @@ fun SettingsScreen(
                         color = accentColor,
                         fontSize = 12.sp
                     )
+
+                    SettingSwitchRow(
+                        title = "صوت مصري طبيعي مجاني (شاكر / سلمى)",
+                        subtitle = "أصوات مصرية حقيقية ar-EG من خدمة مايكروسوفت إيدج: من غير مفتاح ومن غير حد استخدام ومن غير تحميل نموذج، بس محتاجة نت. دي خدمة غير رسمية وممكن تقف أو تتغير في أي وقت، ولو مفيش نت كائني بيكلمك بصوت الجهاز على طول. الجمل اللي اتقالت قبل كده بتتخزن على الموبايل وبتتقال من غير نت.",
+                        checked = settings.useEdgeTts,
+                        accentColor = accentColor,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(useEdgeTts = v) } }
+                    )
+
+                    if (settings.useEdgeTts) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            EdgeVoicePresets.forEach { preset ->
+                                val selected = settings.edgeVoice == preset.id
+                                Text(
+                                    text = preset.label,
+                                    color = if (selected) accentColor else TextSecondary,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (selected) accentColor.copy(alpha = 0.14f) else SurfaceElevated)
+                                        .border(
+                                            1.dp,
+                                            if (selected) accentColor.copy(alpha = 0.5f) else BorderSubtle,
+                                            RoundedCornerShape(50)
+                                        )
+                                        .clickable { onUpdateSettings { it.copy(edgeVoice = preset.id) } }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onTestVoice,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = accentColor),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("اسمع عينة الصوت المصري", fontSize = 13.sp)
+                        }
+                        if (uiState.errorMessage.isNotBlank()) {
+                            Text(
+                                text = uiState.errorMessage,
+                                color = ErrorAmber,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(ErrorAmber.copy(alpha = 0.10f))
+                                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
                     if (settings.provider == AiProvider.GEMINI) {
                         SettingSwitchRow(
                             title = "صوت مصري طبيعي من Gemini (اختياري)",
@@ -958,7 +1143,7 @@ fun SettingsScreen(
                     if (!settings.useGeminiTts || settings.provider != AiProvider.GEMINI) {
                         if (uiState.ttsLocaleLabel.isNotBlank()) {
                             Text(
-                                text = "صوت الجهاز: ${uiState.ttsLocaleLabel}",
+                                text = "صوت الجهاز الاحتياطي: ${uiState.ttsLocaleLabel}",
                                 color = TextSecondary,
                                 fontSize = 12.sp
                             )
