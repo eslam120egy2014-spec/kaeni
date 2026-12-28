@@ -1,0 +1,133 @@
+package com.kaeni.assistant.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.kaeni.assistant.model.AiProvider
+import com.kaeni.assistant.model.KaeniSettings
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Simple persistent repository backed by private SharedPreferences.
+ * Exposes a reactive StateFlow so both the Foreground Service and Compose UI stay in sync.
+ */
+class SettingsRepository private constructor(context: Context) {
+
+    private val prefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val _settings = MutableStateFlow(loadFromPrefs())
+    val settings: StateFlow<KaeniSettings> = _settings.asStateFlow()
+
+    private fun loadFromPrefs(): KaeniSettings {
+        val providerName = prefs.getString(KEY_PROVIDER, AiProvider.GEMINI.name)
+        val provider = AiProvider.entries.firstOrNull { it.name == providerName } ?: AiProvider.GEMINI
+        val storedModel = prefs.getString(KEY_MODEL_NAME, provider.defaultModel).orEmpty()
+            .ifBlank { provider.defaultModel }
+            .removePrefix("models/")
+        val modelName = if (
+            provider == AiProvider.GEMINI &&
+            (storedModel == "gemini-2.5-flash" || storedModel == "gemini-2.0-flash" || storedModel == "gemini-1.5-flash")
+        ) {
+            AiProvider.GEMINI.defaultModel
+        } else {
+            storedModel
+        }
+        return KaeniSettings(
+            provider = provider,
+            apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
+            modelName = modelName,
+            baseUrl = prefs.getString(KEY_BASE_URL, provider.defaultBaseUrl).orEmpty()
+                .ifBlank { provider.defaultBaseUrl },
+            systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, KaeniSettings.DEFAULT_SYSTEM_PROMPT)
+                .orEmpty()
+                .ifBlank { KaeniSettings.DEFAULT_SYSTEM_PROMPT },
+            useGeminiTts = prefs.getBoolean(KEY_USE_GEMINI_TTS, true),
+            geminiTtsModel = prefs.getString(KEY_GEMINI_TTS_MODEL, KaeniSettings.DEFAULT_TTS_MODEL)
+                .orEmpty()
+                .ifBlank { KaeniSettings.DEFAULT_TTS_MODEL },
+            geminiTtsVoice = prefs.getString(KEY_GEMINI_TTS_VOICE, "Achird")
+                .orEmpty()
+                .ifBlank { "Achird" },
+            geminiTtsStyle = prefs.getString(KEY_GEMINI_TTS_STYLE, KaeniSettings.DEFAULT_TTS_STYLE)
+                .orEmpty()
+                .ifBlank { KaeniSettings.DEFAULT_TTS_STYLE },
+            wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false),
+            wakeWords = prefs.getString(KEY_WAKE_WORDS, "كائني,يا كائني,اصحى").orEmpty()
+                .ifBlank { "كائني,يا كائني,اصحى" },
+            wakeScreenOnCall = prefs.getBoolean(KEY_WAKE_SCREEN_ON_CALL, true),
+            phoneActionsEnabled = prefs.getBoolean(KEY_PHONE_ACTIONS_ENABLED, true),
+            sleepBrightness = prefs.getFloat(KEY_SLEEP_BRIGHTNESS, 0.06f).coerceIn(0.01f, 0.5f),
+            awakeBrightness = prefs.getFloat(KEY_AWAKE_BRIGHTNESS, 0.70f).coerceIn(0.2f, 1.0f),
+            speechRate = prefs.getFloat(KEY_SPEECH_RATE, 1.0f).coerceIn(0.6f, 1.6f),
+            speechPitch = prefs.getFloat(KEY_SPEECH_PITCH, 1.08f).coerceIn(0.6f, 1.6f),
+            returnToSleepDelayMs = prefs.getLong(KEY_SLEEP_DELAY_MS, 1800L).coerceIn(500L, 10000L),
+            showCaptions = prefs.getBoolean(KEY_SHOW_CAPTIONS, true),
+            burnInShiftEnabled = prefs.getBoolean(KEY_BURN_IN_SHIFT, true),
+            accentHex = prefs.getString(KEY_ACCENT_HEX, "#F2F7FA").orEmpty().ifBlank { "#F2F7FA" }
+        )
+    }
+
+    fun update(transform: (KaeniSettings) -> KaeniSettings) {
+        val next = transform(_settings.value)
+        _settings.value = next
+        prefs.edit()
+            .putString(KEY_PROVIDER, next.provider.name)
+            .putString(KEY_API_KEY, next.apiKey.trim())
+            .putString(KEY_MODEL_NAME, next.modelName.trim())
+            .putString(KEY_BASE_URL, next.baseUrl.trim())
+            .putString(KEY_SYSTEM_PROMPT, next.systemPrompt.trim())
+            .putBoolean(KEY_USE_GEMINI_TTS, next.useGeminiTts)
+            .putString(KEY_GEMINI_TTS_MODEL, next.geminiTtsModel.trim())
+            .putString(KEY_GEMINI_TTS_VOICE, next.geminiTtsVoice.trim())
+            .putString(KEY_GEMINI_TTS_STYLE, next.geminiTtsStyle.trim())
+            .putBoolean(KEY_WAKE_WORD_ENABLED, next.wakeWordEnabled)
+            .putString(KEY_WAKE_WORDS, next.wakeWords.trim())
+            .putBoolean(KEY_WAKE_SCREEN_ON_CALL, next.wakeScreenOnCall)
+            .putBoolean(KEY_PHONE_ACTIONS_ENABLED, next.phoneActionsEnabled)
+            .putFloat(KEY_SLEEP_BRIGHTNESS, next.sleepBrightness)
+            .putFloat(KEY_AWAKE_BRIGHTNESS, next.awakeBrightness)
+            .putFloat(KEY_SPEECH_RATE, next.speechRate)
+            .putFloat(KEY_SPEECH_PITCH, next.speechPitch)
+            .putLong(KEY_SLEEP_DELAY_MS, next.returnToSleepDelayMs)
+            .putBoolean(KEY_SHOW_CAPTIONS, next.showCaptions)
+            .putBoolean(KEY_BURN_IN_SHIFT, next.burnInShiftEnabled)
+            .putString(KEY_ACCENT_HEX, next.accentHex)
+            .apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "kaeni_settings_prefs"
+        private const val KEY_PROVIDER = "provider"
+        private const val KEY_API_KEY = "api_key"
+        private const val KEY_MODEL_NAME = "model_name"
+        private const val KEY_BASE_URL = "base_url"
+        private const val KEY_SYSTEM_PROMPT = "system_prompt"
+        private const val KEY_USE_GEMINI_TTS = "use_gemini_tts"
+        private const val KEY_GEMINI_TTS_MODEL = "gemini_tts_model"
+        private const val KEY_GEMINI_TTS_VOICE = "gemini_tts_voice"
+        private const val KEY_GEMINI_TTS_STYLE = "gemini_tts_style"
+        private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
+        private const val KEY_WAKE_WORDS = "wake_words"
+        private const val KEY_WAKE_SCREEN_ON_CALL = "wake_screen_on_call"
+        private const val KEY_PHONE_ACTIONS_ENABLED = "phone_actions_enabled"
+        private const val KEY_SLEEP_BRIGHTNESS = "sleep_brightness"
+        private const val KEY_AWAKE_BRIGHTNESS = "awake_brightness"
+        private const val KEY_SPEECH_RATE = "speech_rate"
+        private const val KEY_SPEECH_PITCH = "speech_pitch"
+        private const val KEY_SLEEP_DELAY_MS = "return_to_sleep_delay_ms"
+        private const val KEY_SHOW_CAPTIONS = "show_captions"
+        private const val KEY_BURN_IN_SHIFT = "burn_in_shift_enabled"
+        private const val KEY_ACCENT_HEX = "accent_hex"
+
+        @Volatile
+        private var INSTANCE: SettingsRepository? = null
+
+        fun getInstance(context: Context): SettingsRepository {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: SettingsRepository(context).also { INSTANCE = it }
+            }
+        }
+    }
+}
