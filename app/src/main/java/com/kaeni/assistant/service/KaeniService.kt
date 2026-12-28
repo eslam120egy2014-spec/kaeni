@@ -953,9 +953,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             "أهلا بك" to "يا أهلاً بيك"
         )
         for ((from, to) in replacements) {
-            spoken = spoken.replace(Regex("(?<=^|\s)" + Regex.escape(from) + "(?=\s|$|[.!؟?،])"), to)
+            spoken = spoken.replace(Regex("(?<=^|\\s)" + Regex.escape(from) + "(?=\\s|$|[.!؟?،])"), to)
         }
-        return spoken.replace(Regex("\s+"), " ").trim()
+        return spoken.replace(Regex("\\s+"), " ").trim()
     }
 
     private fun speakTestPhrase() {
