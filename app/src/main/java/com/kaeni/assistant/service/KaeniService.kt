@@ -40,15 +40,13 @@ import com.kaeni.assistant.actions.PhoneActionExecutor
 import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.AiResult
 import com.kaeni.assistant.ai.LocalReplies
-import com.kaeni.assistant.ai.EdgeTtsClient
-import com.kaeni.assistant.ai.EdgeTtsResult
-import com.kaeni.assistant.ai.TtsAudioResult
+import com.kaeni.assistant.voice.OfflineEgyptianVoice
 import com.kaeni.assistant.data.KaeniStateHolder
 import com.kaeni.assistant.data.SettingsRepository
-import com.kaeni.assistant.model.AiProvider
 import com.kaeni.assistant.model.ChatMessage
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.RobotState
+import com.kaeni.assistant.model.VoiceEngine
 import com.kaeni.assistant.wake.WakePhrase
 import com.kaeni.assistant.wake.WakeWordEngine
 import kotlinx.coroutines.CoroutineScope
@@ -72,8 +70,9 @@ import java.util.UUID
  *   in any app or locked with the screen off — no network, no key
  * - Android SpeechRecognizer (ar-EG) for command listening after waking,
  *   and as a screen-on fallback wake path before enrollment
- * - Zero-cost by default: local replies first, device TextToSpeech for voice,
- *   free-tier brains rotating on limit. Gemini TTS is opt-in from Settings.
+ * - Zero-cost by default: local replies first, free-tier brains rotating
+ *   on limit. Voice is the offline Egyptian model (tiny-voca, downloaded
+ *   once from Settings) or the device voice only — no cloud TTS at all.
  * - Partial WakeLock while wake word is enabled + gentle screen wake over lock screen on call
  * - Desk mode is only an optional extra now (face stays on, dim); the
  *   phone can lock normally and the wake engine still hears the call.
@@ -93,7 +92,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private var micRecheckRunnable: Runnable? = null
     private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
         override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
-            val otherRecording = configs.any { cfg -> runCatching { AudioRecordingConfiguration::class.java.getMethod("getClientUid").invoke(cfg) as? Int }.getOrNull()?.let { it != android.os.Process.myUid() } ?: false }
+            val otherRecording = configs.any { it.clientUid != android.os.Process.myUid() }
             if (otherRecording != micBusyByOther) {
                 micBusyByOther = otherRecording
                 mainHandler.post {
@@ -285,8 +284,16 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             audioManager.registerAudioRecordingCallback(recordingCallback, mainHandler)
         } catch (_: Exception) {
         }
+        // The Microsoft Edge voice was removed completely: delete its
+        // cached sentences from old installs so nothing of it remains.
+        try {
+            cacheDir.listFiles { f -> f.name.startsWith("edge_tts_") }
+                ?.forEach { it.delete() }
+        } catch (_: Exception) {
+        }
         setupWakeLocks()
         initTts()
+        refreshOfflineVoiceStatus()
         observeSettings()
         startForegroundSafe()
         KaeniStateHolder.update {
@@ -320,7 +327,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_TEST_TTS -> speakTestPhrase()
+            ACTION_TEST_TTS -> speakTestPhrase(
+                intent.getStringExtra(EXTRA_VOICE_ENGINE)
+                    ?.let { name -> VoiceEngine.entries.firstOrNull { it.name == name } }
+            )
+            ACTION_DOWNLOAD_OFFLINE_VOICE -> downloadOfflineVoice()
+            ACTION_DELETE_OFFLINE_VOICE -> deleteOfflineVoice()
             ACTION_CLEAR_HISTORY -> conversationHistory.clear()
             ACTION_SYNC_SETTINGS -> {
                 syncWakeWordCpuLock()
@@ -387,6 +399,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         activeAiJob?.cancel()
         activeTtsJob?.cancel()
         wakeEngine?.stop()
+        OfflineEgyptianVoice.close()
         destroySpeechRecognizer()
         stopMediaPlayer()
         tts?.stop()
@@ -515,11 +528,20 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             var lastWakeEnabled = isWakeListeningEnabled()
             settingsRepo.settings.collectLatest { s ->
                 applyTtsSettings(s)
-                val engineLabel = when {
-                    s.useGeminiTts && s.provider == AiProvider.GEMINI ->
-                        "Gemini مصري (${s.geminiTtsVoice})"
-                    s.useEdgeTts -> "مصري مجاني (${edgeVoiceLabel(s.edgeVoice)})"
-                    else -> "صوت الجهاز"
+                val engineLabel = when (s.voiceEngine) {
+                    VoiceEngine.OFFLINE_MALE ->
+                        if (OfflineEgyptianVoice.isDownloaded(this@KaeniService)) {
+                            "مصري أوفلاين — راجل"
+                        } else {
+                            "صوت الجهاز (الأوفلاين لسه ما اتحملش)"
+                        }
+                    VoiceEngine.OFFLINE_FEMALE ->
+                        if (OfflineEgyptianVoice.isDownloaded(this@KaeniService)) {
+                            "مصري أوفلاين — ست"
+                        } else {
+                            "صوت الجهاز (الأوفلاين لسه ما اتحملش)"
+                        }
+                    VoiceEngine.DEVICE -> "صوت الجهاز"
                 }
                 KaeniStateHolder.update { it.copy(activeVoiceEngineLabel = engineLabel) }
                 wakeEngine().setSensitivity(s.wakeSensitivity)
@@ -764,90 +786,127 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         tts?.setPitch(s.speechPitch)
     }
 
-    // ---- Speech Output: Gemini Egyptian TTS primary, Android TTS fallback ----
+    // ---- Speech Output: offline Egyptian model, device voice fallback ----
 
-    private fun speak(text: String, isTest: Boolean = false) {
+    private fun speak(
+        text: String,
+        isTest: Boolean = false,
+        engineOverride: VoiceEngine? = null
+    ) {
         val settings = settingsRepo.settings.value
-        val canUseGeminiTts = settings.useGeminiTts &&
-            settings.provider == AiProvider.GEMINI &&
-            AiClient.sanitizeApiKey(settings.apiKey).isNotBlank()
+        val engine = engineOverride ?: settings.voiceEngine
 
         activeTtsJob?.cancel()
         stopMediaPlayer()
         tts?.stop()
 
-        if (!canUseGeminiTts) {
-            if (settings.useEdgeTts) {
-                speakWithEdgeTts(text, settings, isTest)
-            } else {
-                speakWithDeviceTts(text)
-            }
+        if (engine == VoiceEngine.DEVICE) {
+            speakWithDeviceTts(text)
             return
         }
-
-        // Briefly hold thinking state while synthesizing natural Egyptian voice WAV
+        if (!OfflineEgyptianVoice.isDownloaded(this)) {
+            if (isTest) {
+                KaeniStateHolder.update {
+                    it.copy(
+                        errorMessage =
+                            "الصوت المصري الأوفلاين لسه ما اتحملش. " +
+                                "حمّله من الإعدادات الأول (حوالي ٢٧ ميجا مرة واحدة)."
+                    )
+                }
+            }
+            speakWithDeviceTts(text)
+            return
+        }
         setState(RobotState.THINKING, "بيجهز صوته…")
         activeTtsJob = serviceScope.launch {
-            when (val res = AiClient.synthesizeSpeech(settings, text)) {
-                is TtsAudioResult.Success -> {
-                    if (isDestroyed || !isActive) return@launch
+            val wav = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                OfflineEgyptianVoice.synthesizeWav(
+                    context = this@KaeniService,
+                    text = text,
+                    female = engine == VoiceEngine.OFFLINE_FEMALE,
+                    speechRate = settings.speechRate
+                )
+            }
+            if (isDestroyed || !isActive) return@launch
+            if (wav != null) {
+                KaeniStateHolder.update {
+                    it.copy(activeVoiceEngineLabel = engine.label)
+                }
+                playAudioBytes(wav, "wav")
+            } else {
+                if (isTest) {
                     KaeniStateHolder.update {
-                        it.copy(activeVoiceEngineLabel = "Gemini مصري (${settings.geminiTtsVoice})")
-                    }
-                    playAudioBytes(res.wavBytes, "wav")
-                }
-                is TtsAudioResult.Error -> {
-                    if (isDestroyed) return@launch
-                    if (isTest) {
-                        KaeniStateHolder.update { it.copy(errorMessage = res.userMessage) }
-                    }
-                    // Graceful fallback: free Egyptian voice, then device,
-                    // so Kaeni never stays silent.
-                    if (settings.useEdgeTts) {
-                        speakWithEdgeTts(text, settings, isTest)
-                    } else {
-                        speakWithDeviceTts(text)
+                        it.copy(
+                            errorMessage =
+                                "الصوت الأوفلاين معرفش ينطق الجملة دي، " +
+                                    "فقالها بصوت الجهاز."
+                        )
                     }
                 }
+                speakWithDeviceTts(text)
             }
         }
     }
 
-    private fun edgeVoiceLabel(voiceId: String): String = when (voiceId) {
-        "ar-EG-SalmaNeural" -> "سلمى"
-        else -> "شاكر"
+    private fun refreshOfflineVoiceStatus(message: String = "") {
+        KaeniStateHolder.update {
+            it.copy(
+                offlineVoiceDownloaded = OfflineEgyptianVoice.isDownloaded(this),
+                offlineVoiceMessage = message
+            )
+        }
     }
 
-    private fun speakWithEdgeTts(text: String, settings: KaeniSettings, isTest: Boolean) {
-        setState(RobotState.THINKING, "بيجهز صوته…")
-        activeTtsJob = serviceScope.launch {
-            when (val res = EdgeTtsClient.synthesize(
-                text = text,
-                voice = settings.edgeVoice
-                    .ifBlank { KaeniSettings.DEFAULT_EDGE_VOICE },
-                speechRate = settings.speechRate,
-                speechPitch = settings.speechPitch,
-                cacheDir = cacheDir
-            )) {
-                is EdgeTtsResult.Success -> {
-                    if (isDestroyed || !isActive) return@launch
+    private var offlineDownloadJob: Job? = null
+
+    private fun downloadOfflineVoice() {
+        if (offlineDownloadJob?.isActive == true) return
+        if (OfflineEgyptianVoice.isDownloaded(this)) {
+            refreshOfflineVoiceStatus("الصوت المصري الأوفلاين موجود أصلاً على الموبايل.")
+            return
+        }
+        KaeniStateHolder.update {
+            it.copy(
+                offlineVoiceDownloading = true,
+                offlineVoiceProgress = 0f,
+                offlineVoiceMessage = "بينزّل الصوت المصري الأوفلاين (حوالي ٢٧ ميجا)…"
+            )
+        }
+        offlineDownloadJob = serviceScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                OfflineEgyptianVoice.download(this@KaeniService) { progress ->
                     KaeniStateHolder.update {
-                        it.copy(
-                            activeVoiceEngineLabel =
-                                "مصري مجاني (${edgeVoiceLabel(settings.edgeVoice)})"
-                        )
+                        it.copy(offlineVoiceProgress = progress)
                     }
-                    playAudioBytes(res.mp3Bytes, "mp3")
-                }
-                is EdgeTtsResult.Error -> {
-                    if (isDestroyed) return@launch
-                    if (isTest) {
-                        KaeniStateHolder.update { it.copy(errorMessage = res.userMessage) }
-                    }
-                    // Offline or service down: device voice, never silence.
-                    speakWithDeviceTts(text)
                 }
             }
+            KaeniStateHolder.update {
+                it.copy(offlineVoiceDownloading = false, offlineVoiceProgress = 0f)
+            }
+            if (result.isSuccess) {
+                refreshOfflineVoiceStatus(
+                    "نزل واتأكد منه. اختار «مصري أوفلاين» راجل أو ست من فوق، " +
+                        "وبعدها بيشتغل من غير نت خالص."
+                )
+            } else {
+                refreshOfflineVoiceStatus(
+                    "التحميل فشل: ${result.exceptionOrNull()?.localizedMessage ?: "مشكلة نت"}. " +
+                        "كائني هيكلمك بصوت الجهاز لحد ما ينزل."
+                )
+            }
+        }
+    }
+
+    private fun deleteOfflineVoice() {
+        offlineDownloadJob?.cancel()
+        serviceScope.launch {
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                OfflineEgyptianVoice.deleteModel(this@KaeniService)
+            }
+            if (settingsRepo.settings.value.voiceEngine != VoiceEngine.DEVICE) {
+                settingsRepo.update { it.copy(voiceEngine = VoiceEngine.DEVICE) }
+            }
+            refreshOfflineVoiceStatus("اتمسح الصوت الأوفلاين من الموبايل.")
         }
     }
 
@@ -953,12 +1012,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             "أهلا بك" to "يا أهلاً بيك"
         )
         for ((from, to) in replacements) {
-            spoken = spoken.replace(Regex("(?<=^|\\s)" + Regex.escape(from) + "(?=\\s|$|[.!؟?،])"), to)
+            spoken = spoken.replace(Regex("(?<=^|\s)" + Regex.escape(from) + "(?=\s|$|[.!؟?،])"), to)
         }
-        return spoken.replace(Regex("\\s+"), " ").trim()
+        return spoken.replace(Regex("\s+"), " ").trim()
     }
 
-    private fun speakTestPhrase() {
+    private fun speakTestPhrase(engineOverride: VoiceEngine? = null) {
         mainHandler.post {
             acquireInteractionWakeLock()
             wakeEngine?.stop()
@@ -966,11 +1025,11 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             activeAiJob?.cancel()
             activeTtsJob?.cancel()
             stopRecognitionInternal()
-            val sample = "يا أهلاً بيك يا صاحبي! أنا كائني، وبكلمك دلوقتي باللهجة المصرية الطبيعية."
+            val sample = "أهلاً يا عمو إسلام، أنا كائني، صاحي ومستنيك. الساعة دلوقتي واحدة ونص، تحب أعملك إيه؟"
             KaeniStateHolder.update {
                 it.copy(lastUserText = "اختبار الصوت", lastReplyText = sample, errorMessage = "")
             }
-            speak(sample, isTest = true)
+            speak(sample, isTest = true, engineOverride = engineOverride)
         }
     }
 
@@ -1606,6 +1665,11 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_SLEEP = "com.kaeni.assistant.action.SLEEP"
         const val ACTION_STOP = "com.kaeni.assistant.action.STOP"
         const val ACTION_TEST_TTS = "com.kaeni.assistant.action.TEST_TTS"
+        const val ACTION_DOWNLOAD_OFFLINE_VOICE =
+            "com.kaeni.assistant.action.DOWNLOAD_OFFLINE_VOICE"
+        const val ACTION_DELETE_OFFLINE_VOICE =
+            "com.kaeni.assistant.action.DELETE_OFFLINE_VOICE"
+        const val EXTRA_VOICE_ENGINE = "com.kaeni.assistant.extra.VOICE_ENGINE"
         const val ACTION_CLEAR_HISTORY = "com.kaeni.assistant.action.CLEAR_HISTORY"
         const val ACTION_SYNC_SETTINGS = "com.kaeni.assistant.action.SYNC_SETTINGS"
         const val ACTION_ENROLL_WAKE_WORD = "com.kaeni.assistant.action.ENROLL_WAKE_WORD"
@@ -1624,10 +1688,18 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         private const val MIC_BUSY_RECHECK_MS = 5_000L
         private const val CONVERSATION_RESET_MS = 3 * 60 * 1000L
 
-        fun sendAction(context: Context, action: String, wakePhrase: WakePhrase? = null) {
+        fun sendAction(
+            context: Context,
+            action: String,
+            wakePhrase: WakePhrase? = null,
+            voiceEngine: VoiceEngine? = null
+        ) {
             val intent = Intent(context, KaeniService::class.java).setAction(action)
             if (wakePhrase != null) {
                 intent.putExtra(EXTRA_WAKE_PHRASE, wakePhrase.name)
+            }
+            if (voiceEngine != null) {
+                intent.putExtra(EXTRA_VOICE_ENGINE, voiceEngine.name)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

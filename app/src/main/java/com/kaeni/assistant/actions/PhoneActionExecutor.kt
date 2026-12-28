@@ -8,6 +8,9 @@ import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.provider.Telephony
+import com.kaeni.assistant.data.AssistantPrefs
+import com.kaeni.assistant.data.KaeniStateHolder
+import com.kaeni.assistant.home.HomeAssistantClient
 import org.json.JSONObject
 import java.util.Locale
 
@@ -89,6 +92,16 @@ object PhoneActionExecutor {
                     context,
                     phone = action.json.optString("phone"),
                     text = action.json.optString("text")
+                )
+                "WHATSAPP_TO_NAME" -> whatsAppToName(
+                    context,
+                    name = action.json.optString("name"),
+                    text = action.json.optString("text")
+                )
+                "VACUUM" -> vacuum(context, action.json.optString("command"))
+                "HOME_ASSISTANT" -> homeAssistantDevice(
+                    target = action.json.optString("target"),
+                    turnOn = action.json.optBoolean("on", true)
                 )
                 else -> ActionResult.Failed("الأمر ده غير مدعوم حالياً.")
             }
@@ -275,6 +288,81 @@ object PhoneActionExecutor {
             return ActionResult.Executed("فتح واتساب")
         }
         return ActionResult.Failed("واتساب مش مثبّت.")
+    }
+
+    /**
+     * «ابعت واتساب لفلان وقوله كذا»: resolve the spoken name in the
+     * phone contacts, then open that WhatsApp chat with the text
+     * ready. The user presses send himself — Android offers no
+     * silent-send path without an accessibility service.
+     */
+    private fun whatsAppToName(context: Context, name: String, text: String): ActionResult {
+        val spokenName = name.trim()
+        if (spokenName.isBlank()) return ActionResult.Failed("اسم مين يا صاحبي؟")
+        if (!ContactsHelper.hasPermission(context)) {
+            return ActionResult.Failed(
+                "محتاج إذن جهات الاتصال عشان أوصل لرقم $spokenName. فعّله من إعدادات كائني، قسم واتساب."
+            )
+        }
+        val match = ContactsHelper.findByName(context, spokenName)
+            ?: return ActionResult.Failed("ملقتش اسم «$spokenName» في جهات اتصالك يا صاحبي.")
+        val result = openWhatsApp(context, match.phone, text)
+        return if (result is ActionResult.Executed) {
+            ActionResult.Executed("فتح واتساب على ${match.displayName}، دوس إرسال بنفسك")
+        } else {
+            result
+        }
+    }
+
+    /**
+     * Roborock vacuum. With Home Assistant connected this really
+     * starts/stops/docks it by voice (background thread, result
+     * shown on the face). Without it — the user's situation today,
+     * he only has the Roborock app — it opens the Roborock app for
+     * one tap. No fake direct connection is claimed.
+     */
+    private fun vacuum(context: Context, command: String): ActionResult {
+        if (AssistantPrefs.homeAssistantConfigured) {
+            Thread {
+                val message = when (val res = HomeAssistantClient.vacuum(command)) {
+                    is HomeAssistantClient.Result.Ok -> res.message
+                    is HomeAssistantClient.Result.Failed -> res.message
+                }
+                KaeniStateHolder.update {
+                    it.copy(lastReplyText = message, statusLabel = message)
+                }
+            }.start()
+            return ActionResult.Executed("بيكلم Home Assistant عشان المكنسة")
+        }
+        val pm = context.packageManager
+        for (pkg in listOf("com.roborock.smart", "com.xiaomi.smarthome")) {
+            val launch = pm.getLaunchIntentForPackage(pkg)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(launch)
+                return ActionResult.Executed("فتح تطبيق المكنسة")
+            }
+        }
+        return ActionResult.Failed("تطبيق Roborock مش مثبّت على الموبايل.")
+    }
+
+    /** Lights/AC/etc. via Home Assistant; honest failure without it. */
+    private fun homeAssistantDevice(target: String, turnOn: Boolean): ActionResult {
+        if (!AssistantPrefs.homeAssistantConfigured) {
+            return ActionResult.Failed(
+                "Home Assistant مش متوصل، فمش هقدر أتحكم في $target بصوتي."
+            )
+        }
+        Thread {
+            val message = when (val res = HomeAssistantClient.device(target, turnOn)) {
+                is HomeAssistantClient.Result.Ok -> res.message
+                is HomeAssistantClient.Result.Failed -> res.message
+            }
+            KaeniStateHolder.update {
+                it.copy(lastReplyText = message, statusLabel = message)
+            }
+        }.start()
+        return ActionResult.Executed("بيكلم Home Assistant")
     }
 
     private fun openApp(context: Context, rawName: String): ActionResult {

@@ -1,6 +1,9 @@
 package com.kaeni.assistant.ai
 
 import com.kaeni.assistant.actions.PhoneAction
+import com.kaeni.assistant.data.AssistantPrefs
+import com.kaeni.assistant.data.MemoryStore
+import com.kaeni.assistant.data.NotificationInbox
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -33,6 +36,14 @@ object LocalReplies {
         text = stripWakePhrase(text)
         if (text.isBlank()) return LocalReply("أيوه يا صاحبي، أنا سامعك. عايز إيه؟")
         val words = text.split(" ").filter { it.isNotBlank() }
+
+        // Assistant extras first, all on-device: memory, WhatsApp to a
+        // named contact, the Roborock vacuum / smart home, and the
+        // notification inbox. None of these burn any API quota.
+        memoryReply(rawText, text)?.let { return it }
+        whatsappReply(rawText, text)?.let { return it }
+        homeReply(text)?.let { return it }
+        notificationsReply(text)?.let { return it }
 
         // Actions with numbers / app names first.
         timerReply(text)?.let { return it }
@@ -132,6 +143,227 @@ object LocalReplies {
         }
 
         return null
+    }
+
+    /**
+     * On-device memory commands: «افتكر إن...»، «فكرني بكذا»,
+     * «اسمي كذا» / «ناديني كذا»، «عندي معاد...»، «انت فاكر إيه عني»،
+     * «مواعيدي إيه»، «امسح ذاكرتك». Payloads are taken from the raw
+     * utterance so names and facts keep their real spelling.
+     */
+    private fun memoryReply(rawText: String, text: String): LocalReply? {
+        // Recall / clear first, they contain the remember triggers.
+        if (text.contains("فاكر ايه عني") || text.contains("فاكر عني ايه") ||
+            text.contains("ذاكرتك فيها ايه") || text.contains("انت فاكر ايه")
+        ) {
+            return LocalReply(MemoryStore.spokenRecall())
+        }
+        if (text.contains("امسح ذاكرتك") || text.contains("انسي كل حاجه") ||
+            text.contains("انس كل حاجه") || text.contains("امسح اللي فاكره")
+        ) {
+            MemoryStore.clearAll()
+            return LocalReply("مسحت ذاكرتي كلها يا صاحبي، نبدأ من جديد.")
+        }
+        if (text.contains("مواعيدي ايه") || text.contains("عندي مواعيد ايه") ||
+            text.contains("مواعيدي") && wordsAreFew(text)
+        ) {
+            val appointments = MemoryStore.facts().filter {
+                val t = normalize(it.text)
+                t.contains("معاد") || t.contains("موعد") || t.contains("ميعاد")
+            }
+            return LocalReply(
+                if (appointments.isEmpty()) {
+                    "مش محفوظ عندي مواعيد يا صاحبي. قولي «عندي معاد» وبعده التفاصيل وأحفظه."
+                } else {
+                    "مواعيدك المحفوظة: " + appointments.takeLast(4)
+                        .joinToString("، و") { it.text.trimEnd('.') } + "."
+                }
+            )
+        }
+
+        // Name: «اسمي إسلام» / «ناديني عمو إسلام»
+        val nameMatch = Regex("""(?:اسمي|ناديني|نادينى)\s+(.+)$""")
+            .find(rawText.trim())
+        if (nameMatch != null &&
+            (text.startsWith("اسمي") || text.startsWith("انا اسمي") || text.startsWith("ناديني"))
+        ) {
+            val name = nameMatch.groupValues[1].trim()
+                .replace(Regex("[؟?!.،,؛:]+$"), "")
+                .split(" ").take(3).joinToString(" ")
+            if (name.isNotBlank()) {
+                MemoryStore.setUserName(name)
+                return LocalReply("حاضر يا $name، حفظت اسمك عندي على الموبايل.")
+            }
+        }
+
+        // Appointment stated as a fact: «عندي معاد بكرة الساعة خمسة»
+        if (text.startsWith("عندي معاد") || text.startsWith("عندي موعد") ||
+            text.startsWith("عندي ميعاد")
+        ) {
+            val fact = stripRawWakePhrase(rawText)
+            return if (MemoryStore.remember(fact)) {
+                LocalReply("حفظت المعاد عندي يا صاحبي: $fact.")
+            } else {
+                LocalReply("المعاد ده محفوظ عندي أصلاً يا صاحبي.")
+            }
+        }
+
+        // Remember: «افتكر إن...» / «خليك فاكر إن...» / «فكرني بكذا»
+        // («فكرني بعد ١٠ دقايق» is a timer, handled later.)
+        val isRemember = text.startsWith("افتكر") || text.startsWith("خليك فاكر") ||
+            text.startsWith("سجل عندك") || text.startsWith("احفظ ان") ||
+            (text.startsWith("فكرني ب") && !text.startsWith("فكرني بعد"))
+        if (isRemember) {
+            val payload = if (text.startsWith("فكرني ب")) {
+                // «فكرني بمعاد الدكتور» → «معاد الدكتور»
+                Regex("""فكرني\s*ب\s*(.+)$""")
+                    .find(stripRawWakePhrase(rawText))?.groupValues?.get(1)?.trim()
+            } else {
+                Regex(
+                    """(?:افتكر|إفتكر|خليك فاكر|سجل عندك|احفظ)\s*(?:إن|ان)?\s+(.+)$"""
+                ).find(stripRawWakePhrase(rawText))?.groupValues?.get(1)?.trim()
+            }?.replace(Regex("[؟?!.،,؛:]+$"), "")
+            if (payload.isNullOrBlank()) {
+                return LocalReply("أفتكر إيه يا صاحبي؟ قولي «افتكر إن» وبعدها الحاجة.")
+            }
+            return if (MemoryStore.remember(payload)) {
+                LocalReply("حفظتها عندي يا صاحبي: $payload.")
+            } else {
+                LocalReply("دي محفوظة عندي أصلاً يا صاحبي.")
+            }
+        }
+        return null
+    }
+
+    private fun wordsAreFew(text: String): Boolean =
+        text.split(" ").filter { it.isNotBlank() }.size <= 4
+
+    /**
+     * «ابعت واتساب لفلان وقوله كذا» — opens the WhatsApp chat with
+     * the text ready; the user presses send himself. Android does
+     * not allow silent sending without an accessibility service, and
+     * Kaeni does not pretend otherwise.
+     */
+    private fun whatsappReply(rawText: String, text: String): LocalReply? {
+        if (!text.contains("واتساب") && !text.contains("واتس اب")) return null
+        val namePatterns = listOf(
+            Regex("""ابعت\s+(?:واتساب|واتس اب)\s+ل\s*(.+?)(?:\s+وقوله|\s+قوله|\s+قولها|\s+وقولها|\s+قول له|\s+وقول له|$)"""),
+            Regex("""ابعت\s+ل\s*(.+?)\s+(?:علي|على)\s+(?:واتساب|واتس اب)"""),
+            Regex("""كلم\s+(.+?)\s+(?:واتساب|واتس اب)""")
+        )
+        var name: String? = null
+        for (pattern in namePatterns) {
+            val found = pattern.find(text)?.groupValues?.get(1)?.trim()
+            if (!found.isNullOrBlank()) {
+                name = found.split(" ").take(3).joinToString(" ")
+                break
+            }
+        }
+        if (name.isNullOrBlank()) return null // plain «افتح واتساب» etc.
+        val message = Regex("""(?:وقوله|قوله|قولها|وقولها|قول له|وقول له|قولو)\s+(.+)$""")
+            .find(rawText.trim())?.groupValues?.get(1)?.trim()
+            ?.replace(Regex("[؟?!.،,؛:]+$"), "")
+            .orEmpty()
+        val reply = if (message.isBlank()) {
+            "بفتح واتساب على $name يا صاحبي، اكتب ودوس إرسال بنفسك."
+        } else {
+            "بفتح واتساب على $name والنص جاهز يا صاحبي، دوس إرسال بنفسك."
+        }
+        return LocalReply(
+            reply = reply,
+            action = PhoneAction(
+                "WHATSAPP_TO_NAME",
+                JSONObject().put("name", name).put("text", message)
+            )
+        )
+    }
+
+    /**
+     * Roborock vacuum + smart home. Full voice control needs Home
+     * Assistant connected (the user does not have it yet — only the
+     * Roborock app), so without it «شغل المكنسة» honestly opens the
+     * Roborock app for one tap, and lights/AC say so plainly.
+     */
+    private fun homeReply(text: String): LocalReply? {
+        val isVacuum = text.contains("مكنسه") || text.contains("روبوروك") ||
+            text.contains("roborock")
+        if (isVacuum) {
+            val command = when {
+                text.contains("وقف") || text.contains("اوقف") ||
+                    text.contains("اقفل") || text.contains("اطفي") -> "stop"
+                text.contains("رجع") || text.contains("ارجع") ||
+                    text.contains("مكانها") || text.contains("القاعده") ||
+                    text.contains("الشاحن") -> "dock"
+                text.contains("شغل") || text.contains("ابدا") ||
+                    text.contains("نضف") || text.contains("تنضيف") -> "start"
+                else -> return null
+            }
+            val reply = if (AssistantPrefs.homeAssistantConfigured) {
+                when (command) {
+                    "start" -> "حاضر يا صاحبي، بشغل المكنسة."
+                    "stop" -> "حاضر يا صاحبي، بوقف المكنسة."
+                    else -> "حاضر يا صاحبي، برجع المكنسة مكانها."
+                }
+            } else {
+                "بفتح لك تطبيق المكنسة يا صاحبي، دوس بدء التنظيف من هناك. " +
+                    "التحكم الكامل بصوتك محتاج Home Assistant، وشرحه في الإعدادات."
+            }
+            return LocalReply(
+                reply = reply,
+                action = PhoneAction("VACUUM", JSONObject().put("command", command))
+            )
+        }
+
+        val deviceMatch = Regex(
+            """^(شغل|اطفي|اقفل|افتح)\s+(النور|التكييف|المروحه|التلفزيون|اللمبه)(?:\s|$)"""
+        ).find(text) ?: return null
+        val verb = deviceMatch.groupValues[1]
+        val target = deviceMatch.groupValues[2]
+        val turnOn = verb == "شغل" || verb == "افتح"
+        if (!AssistantPrefs.homeAssistantConfigured) {
+            return LocalReply(
+                "معندكش Home Assistant متوصل يا صاحبي، فمش هقدر أتحكم في $target بصوتي. " +
+                    "التوصيلة شرحها في إعدادات البيت الذكي."
+            )
+        }
+        return LocalReply(
+            reply = if (turnOn) "حاضر يا صاحبي، بشغل $target." else "حاضر يا صاحبي، بطفي $target.",
+            action = PhoneAction(
+                "HOME_ASSISTANT",
+                JSONObject().put("target", target).put("on", turnOn)
+            )
+        )
+    }
+
+    /** «فيه إشعارات إيه» / «اقرا الإشعارات» / «امسح الإشعارات» */
+    private fun notificationsReply(text: String): LocalReply? {
+        if (!text.contains("اشعارات") && !text.contains("الاشعارات")) return null
+        if (text.contains("امسح")) {
+            NotificationInbox.clear()
+            return LocalReply("مسحت الإشعارات المحفوظة يا صاحبي.")
+        }
+        if (text.contains("ايه") || text.contains("اقرا") ||
+            text.contains("وصل") || text.contains("فيه")
+        ) {
+            return LocalReply(NotificationInbox.spokenSummary())
+        }
+        return null
+    }
+
+    /** Raw utterance minus a leading wake phrase, spelling untouched. */
+    private fun stripRawWakePhrase(rawText: String): String {
+        var t = rawText.trim()
+        val prefixes = listOf(
+            "اصحي يا كائني", "اصحى يا كائني", "يا كائني", "كائني", "اصحي", "اصحى"
+        )
+        for (p in prefixes) {
+            if (t == p) return ""
+            if (t.startsWith("$p ")) {
+                t = t.removePrefix("$p ").trim()
+                break
+            }
+        }
+        return t
     }
 
     private fun stripWakePhrase(text: String): String {

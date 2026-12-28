@@ -5,12 +5,18 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import com.kaeni.assistant.ai.UsageCounter
+import com.kaeni.assistant.data.AssistantPrefs
+import com.kaeni.assistant.data.MemoryStore
+import com.kaeni.assistant.data.NotificationInbox
 
 class KaeniApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
         UsageCounter.init(this)
+        MemoryStore.init(this)
+        AssistantPrefs.init(this)
+        NotificationInbox.init(this)
         createNotificationChannel()
     }
 

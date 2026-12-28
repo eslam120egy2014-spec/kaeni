@@ -12,8 +12,13 @@ android {
         applicationId = "com.kaeni.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.8.0"
+        // ONNX Runtime ships native libraries per ABI; keep the APK lean
+        // with the phone ABIs only (no x86 emulator build).
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+        versionCode = 10
+        versionName = "0.9.0"
     }
 
     buildTypes {
@@ -58,6 +63,7 @@ dependencies {
     implementation(libs.androidx.material3)
     implementation(libs.androidx.material.icons.extended)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.onnxruntime.android)
 
     debugImplementation(libs.androidx.ui.tooling)
 }

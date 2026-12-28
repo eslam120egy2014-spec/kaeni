@@ -24,30 +24,18 @@ enum class AiProvider(val displayName: String, val defaultModel: String, val def
     )
 }
 
-data class GeminiVoiceOption(
-    val id: String,
-    val label: String
-)
-
-data class EdgeVoiceOption(
-    val id: String,
-    val label: String
-)
-
-// Free Microsoft Edge ar-EG neural voices: real Egyptian, no key, no quota.
-val EdgeVoicePresets = listOf(
-    EdgeVoiceOption("ar-EG-ShakirNeural", "شاكر — راجل مصري"),
-    EdgeVoiceOption("ar-EG-SalmaNeural", "سلمى — ست مصرية")
-)
-
-val GeminiVoicePresets = listOf(
-    GeminiVoiceOption("Achird", "ودود"),
-    GeminiVoiceOption("Puck", "حيوي"),
-    GeminiVoiceOption("Sulafat", "دافي"),
-    GeminiVoiceOption("Charon", "هادي ورزين"),
-    GeminiVoiceOption("Zephyr", "مشرق"),
-    GeminiVoiceOption("Leda", "خفيف")
-)
+/**
+ * The only voices Kaeni has: the offline Egyptian model (tiny-voca,
+ * downloaded once from Settings, then no internet and no key), or the
+ * device voice. Default is the device voice until the user downloads
+ * the model and picks the offline voice himself. Before the download,
+ * or if synthesis fails, the device voice speaks.
+ */
+enum class VoiceEngine(val label: String) {
+    DEVICE("صوت الجهاز"),
+    OFFLINE_MALE("مصري أوفلاين — راجل"),
+    OFFLINE_FEMALE("مصري أوفلاين — ست")
+}
 
 data class KaeniSettings(
     val provider: AiProvider = AiProvider.GEMINI,
@@ -61,16 +49,7 @@ data class KaeniSettings(
     val openRouterApiKey: String = "",
     val openRouterModel: String = DEFAULT_OPENROUTER_MODEL,
     val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
-    // Device TextToSpeech is the default (free, no quota). Gemini TTS is
-    // opt-in only because every reply burns the Google key's free limit.
-    val useGeminiTts: Boolean = false,
-    // Free Egyptian neural voice (Edge ar-EG): no key, no quota, needs
-    // internet, falls back to the device voice when offline.
-    val useEdgeTts: Boolean = true,
-    val edgeVoice: String = DEFAULT_EDGE_VOICE,
-    val geminiTtsModel: String = DEFAULT_TTS_MODEL,
-    val geminiTtsVoice: String = "Achird",
-    val geminiTtsStyle: String = DEFAULT_TTS_STYLE,
+    val voiceEngine: VoiceEngine = VoiceEngine.DEVICE,
     // False only when the user explicitly stopped the service (Settings
     // toggle or the notification stop button). Lets the app tell a MIUI
     // background kill apart from a deliberate stop, so it can revive the
@@ -107,12 +86,6 @@ data class KaeniSettings(
         const val OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
         const val DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 
-        const val DEFAULT_EDGE_VOICE = "ar-EG-ShakirNeural"
-        const val DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts"
-        const val STUDIO_TTS_MODEL = "gemini-3.8-flash-tts"
-        const val DEFAULT_TTS_STYLE =
-            "natural warm authentic Egyptian Arabic accent (Cairene colloquial), friendly relaxed desk companion"
-
         const val DEFAULT_SYSTEM_PROMPT =
             "أنت \"كائني\"، مساعد صوتي ذكي ولطيف على شكل روبوت صغير عايش على مكتب المستخدم. " +
             "اتكلم دايماً بالعامية المصرية الطبيعية الودودة والذكية (لهجة قاهرية يومية طبيعية). " +
@@ -140,7 +113,12 @@ data class KaeniUiState(
     val wakeEnrollmentMessage: String = "",
     val hasMicPermission: Boolean = false,
     val ttsLocaleLabel: String = "",
-    val activeVoiceEngineLabel: String = "صوت الجهاز"
+    val activeVoiceEngineLabel: String = "صوت الجهاز",
+    // Offline Egyptian model (tiny-voca) download state for Settings.
+    val offlineVoiceDownloaded: Boolean = false,
+    val offlineVoiceDownloading: Boolean = false,
+    val offlineVoiceProgress: Float = 0f,
+    val offlineVoiceMessage: String = ""
 )
 
 data class ChatMessage(

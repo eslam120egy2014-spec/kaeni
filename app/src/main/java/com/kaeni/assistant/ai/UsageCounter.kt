@@ -17,14 +17,12 @@ object UsageCounter {
     const val PROVIDER_GROQ = "Groq"
     const val PROVIDER_OPENROUTER = "OpenRouter"
     const val PROVIDER_OPENAI = "OpenAI / متوافق"
-    const val PROVIDER_GEMINI_TTS = "صوت Gemini"
 
     val KNOWN_PROVIDERS = listOf(
         PROVIDER_GEMINI,
         PROVIDER_GROQ,
         PROVIDER_OPENROUTER,
-        PROVIDER_OPENAI,
-        PROVIDER_GEMINI_TTS
+        PROVIDER_OPENAI
     )
 
     private const val PREFS_NAME = "kaeni_usage_counter"

@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.kaeni.assistant.model.AiProvider
 import com.kaeni.assistant.model.KaeniSettings
+import com.kaeni.assistant.model.VoiceEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,15 +35,19 @@ class SettingsRepository private constructor(context: Context) {
         } else {
             storedModel
         }
-        // One-time migration: Gemini TTS used to be the default and burned the
-        // free Google quota on every reply. Force device TTS once; the user
-        // can re-enable Gemini TTS from Settings if they really want it.
-        if (!prefs.getBoolean(KEY_TTS_DEFAULT_MIGRATED, false)) {
+        // Microsoft Edge / Gemini cloud voices were removed completely.
+        // Drop their old preference keys so nothing stale lingers.
+        if (prefs.contains(KEY_USE_EDGE_TTS) || prefs.contains(KEY_USE_GEMINI_TTS)) {
             prefs.edit()
-                .putBoolean(KEY_USE_GEMINI_TTS, false)
-                .putBoolean(KEY_TTS_DEFAULT_MIGRATED, true)
+                .remove(KEY_USE_EDGE_TTS).remove(KEY_EDGE_VOICE)
+                .remove(KEY_USE_GEMINI_TTS).remove(KEY_GEMINI_TTS_MODEL)
+                .remove(KEY_GEMINI_TTS_VOICE).remove(KEY_GEMINI_TTS_STYLE)
+                .remove(KEY_TTS_DEFAULT_MIGRATED)
                 .apply()
         }
+        val voiceEngine = VoiceEngine.entries.firstOrNull {
+            it.name == prefs.getString(KEY_VOICE_ENGINE, VoiceEngine.DEVICE.name)
+        } ?: VoiceEngine.DEVICE
         return KaeniSettings(
             provider = provider,
             apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
@@ -60,20 +65,7 @@ class SettingsRepository private constructor(context: Context) {
             systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, KaeniSettings.DEFAULT_SYSTEM_PROMPT)
                 .orEmpty()
                 .ifBlank { KaeniSettings.DEFAULT_SYSTEM_PROMPT },
-            useGeminiTts = prefs.getBoolean(KEY_USE_GEMINI_TTS, false),
-            useEdgeTts = prefs.getBoolean(KEY_USE_EDGE_TTS, true),
-            edgeVoice = prefs.getString(KEY_EDGE_VOICE, KaeniSettings.DEFAULT_EDGE_VOICE)
-                .orEmpty()
-                .ifBlank { KaeniSettings.DEFAULT_EDGE_VOICE },
-            geminiTtsModel = prefs.getString(KEY_GEMINI_TTS_MODEL, KaeniSettings.DEFAULT_TTS_MODEL)
-                .orEmpty()
-                .ifBlank { KaeniSettings.DEFAULT_TTS_MODEL },
-            geminiTtsVoice = prefs.getString(KEY_GEMINI_TTS_VOICE, "Achird")
-                .orEmpty()
-                .ifBlank { "Achird" },
-            geminiTtsStyle = prefs.getString(KEY_GEMINI_TTS_STYLE, KaeniSettings.DEFAULT_TTS_STYLE)
-                .orEmpty()
-                .ifBlank { KaeniSettings.DEFAULT_TTS_STYLE },
+            voiceEngine = voiceEngine,
             serviceEnabledByUser = prefs.getBoolean(KEY_SERVICE_ENABLED_BY_USER, true),
             deskModeEnabled = prefs.getBoolean(KEY_DESK_MODE_ENABLED, false),
             wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false),
@@ -108,12 +100,7 @@ class SettingsRepository private constructor(context: Context) {
             .putString(KEY_OPENROUTER_API_KEY, next.openRouterApiKey.trim())
             .putString(KEY_OPENROUTER_MODEL, next.openRouterModel.trim())
             .putString(KEY_SYSTEM_PROMPT, next.systemPrompt.trim())
-            .putBoolean(KEY_USE_GEMINI_TTS, next.useGeminiTts)
-            .putBoolean(KEY_USE_EDGE_TTS, next.useEdgeTts)
-            .putString(KEY_EDGE_VOICE, next.edgeVoice.trim())
-            .putString(KEY_GEMINI_TTS_MODEL, next.geminiTtsModel.trim())
-            .putString(KEY_GEMINI_TTS_VOICE, next.geminiTtsVoice.trim())
-            .putString(KEY_GEMINI_TTS_STYLE, next.geminiTtsStyle.trim())
+            .putString(KEY_VOICE_ENGINE, next.voiceEngine.name)
             .putBoolean(KEY_SERVICE_ENABLED_BY_USER, next.serviceEnabledByUser)
             .putBoolean(KEY_DESK_MODE_ENABLED, next.deskModeEnabled)
             .putBoolean(KEY_WAKE_WORD_ENABLED, next.wakeWordEnabled)
@@ -144,6 +131,9 @@ class SettingsRepository private constructor(context: Context) {
         private const val KEY_OPENROUTER_API_KEY = "openrouter_api_key"
         private const val KEY_OPENROUTER_MODEL = "openrouter_model"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
+        private const val KEY_VOICE_ENGINE = "voice_engine"
+        // Removed cloud-voice keys, kept only so the migration above can
+        // delete them from old installs.
         private const val KEY_USE_GEMINI_TTS = "use_gemini_tts"
         private const val KEY_USE_EDGE_TTS = "use_edge_tts"
         private const val KEY_EDGE_VOICE = "edge_voice"

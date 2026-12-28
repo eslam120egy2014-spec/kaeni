@@ -36,6 +36,7 @@ import com.kaeni.assistant.ui.screens.KaeniScreen
 import com.kaeni.assistant.ui.screens.SettingsScreen
 import com.kaeni.assistant.ui.theme.KaeniTheme
 import com.kaeni.assistant.ui.theme.parseHexColor
+import com.kaeni.assistant.model.VoiceEngine
 
 class MainActivity : ComponentActivity() {
 
@@ -145,15 +146,28 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onBack = { showSettings = false },
-                            onTestVoice = {
+                            onTestVoice = { engine: VoiceEngine ->
                                 if (hasMicPermission) {
                                     KaeniService.sendAction(
                                         this@MainActivity,
-                                        KaeniService.ACTION_TEST_TTS
+                                        KaeniService.ACTION_TEST_TTS,
+                                        voiceEngine = engine
                                     )
                                 } else {
                                     permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                                 }
+                            },
+                            onDownloadOfflineVoice = {
+                                KaeniService.sendAction(
+                                    this@MainActivity,
+                                    KaeniService.ACTION_DOWNLOAD_OFFLINE_VOICE
+                                )
+                            },
+                            onDeleteOfflineVoice = {
+                                KaeniService.sendAction(
+                                    this@MainActivity,
+                                    KaeniService.ACTION_DELETE_OFFLINE_VOICE
+                                )
                             },
                             onClearHistory = {
                                 if (uiState.isServiceRunning) {

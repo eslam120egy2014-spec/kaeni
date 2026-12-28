@@ -20,6 +20,10 @@
          (background-activity-launch exemption). -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <!-- «ابعت واتساب لفلان»: look the spoken name up in contacts.
+         Granted by the user from Kaeni's settings, WhatsApp section;
+         contacts never leave the phone. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
 
     <uses-feature
         android:name="android.hardware.microphone"
@@ -58,6 +62,12 @@
         <intent>
             <action android:name="android.intent.action.SET_TIMER" />
         </intent>
+        <!-- WhatsApp chat deep link + Roborock app launch («شغل المكنسة»
+             opens the Roborock app until Home Assistant is connected). -->
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
+        <package android:name="com.roborock.smart" />
+        <package android:name="com.xiaomi.smarthome" />
     </queries>
 
     <application
@@ -89,6 +99,21 @@
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- Reads important notifications (WhatsApp, missed calls)
+             aloud. Only works after the user grants notification
+             access in Android settings AND enables the toggle in
+             Kaeni's settings. On-device only, never sent anywhere. -->
+        <service
+            android:name=".service.KaeniNotificationListener"
+            android:enabled="true"
+            android:exported="false"
+            android:label="كائني — قراءة الإشعارات"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
     </application>
 

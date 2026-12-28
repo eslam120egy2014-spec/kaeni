@@ -1,0 +1,471 @@
+package com.kaeni.assistant.ui.screens
+
+import android.Manifest
+import android.content.Intent
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
+import com.kaeni.assistant.actions.ContactsHelper
+import com.kaeni.assistant.data.AssistantPrefs
+import com.kaeni.assistant.data.MemoryStore
+import com.kaeni.assistant.data.NotificationInbox
+import com.kaeni.assistant.home.HomeAssistantClient
+import com.kaeni.assistant.ui.theme.BorderSubtle
+import com.kaeni.assistant.ui.theme.ErrorAmber
+import com.kaeni.assistant.ui.theme.SurfaceDark
+import com.kaeni.assistant.ui.theme.SurfaceElevated
+import com.kaeni.assistant.ui.theme.TextPrimary
+import com.kaeni.assistant.ui.theme.TextSecondary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Settings cards for the assistant extras: on-device memory,
+ * WhatsApp by name, reading important notifications, and the
+ * Roborock vacuum / smart home. Kept in their own file with their
+ * own prefs (AssistantPrefs/MemoryStore) so they never fight the
+ * brain/voice settings.
+ */
+@Composable
+fun AssistantSettingsCards(accentColor: Color) {
+    MemoryCard(accentColor)
+    WhatsAppCard(accentColor)
+    NotificationsCard(accentColor)
+    SmartHomeCard(accentColor)
+}
+
+@Composable
+private fun MemoryCard(accentColor: Color) {
+    var facts by remember { mutableStateOf(MemoryStore.facts()) }
+    var userName by remember { mutableStateOf(MemoryStore.userName()) }
+    var cleared by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        facts = MemoryStore.facts()
+        userName = MemoryStore.userName()
+    }
+
+    AssistantCard(title = "ذاكرة كائني") {
+        Text(
+            text = "قوله «افتكر إن...» أو «عندي معاد...» أو «اسمي كذا» فيحفظها هنا على الموبايل بس. " +
+                "واسأله «انت فاكر إيه عني» فيقولك. ملخص صغير منها بيروح مع سؤالك للمخ عشان الرد يبقى شخصي، " +
+                "والقايمة الكاملة مبتطلعش من الموبايل.",
+            color = TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp
+        )
+        if (userName.isNotBlank()) {
+            Text(text = "اسمك المحفوظ: $userName", color = TextPrimary, fontSize = 13.sp)
+        }
+        if (facts.isEmpty()) {
+            Text(text = "لسه مفيش حاجة محفوظة.", color = TextSecondary, fontSize = 13.sp)
+        } else {
+            facts.forEachIndexed { index, fact ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "• ${fact.text}",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = {
+                        MemoryStore.forgetAt(index)
+                        facts = MemoryStore.facts()
+                    }) {
+                        Text(text = "امسح", color = ErrorAmber, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+        OutlinedButton(
+            onClick = {
+                MemoryStore.clearAll()
+                facts = emptyList()
+                userName = ""
+                cleared = true
+            },
+            modifier = Modifier.fillMaxWidth(),
+            border = androidx.compose.foundation.BorderStroke(
+                1.dp, accentColor.copy(alpha = 0.5f)
+            )
+        ) {
+            Icon(
+                Icons.Rounded.DeleteSweep,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = accentColor
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = if (cleared) "اتمسحت الذاكرة ✓" else "امسح ذاكرة كائني كلها",
+                color = accentColor,
+                fontSize = 13.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun WhatsAppCard(accentColor: Color) {
+    val context = LocalContext.current
+    var granted by remember { mutableStateOf(ContactsHelper.hasPermission(context)) }
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { result -> granted = result }
+    LaunchedEffect(Unit) { granted = ContactsHelper.hasPermission(context) }
+
+    AssistantCard(title = "واتساب بالاسم") {
+        Text(
+            text = "قوله «ابعت واتساب لفلان وقوله كذا» فيفتح المحادثة والنص جاهز، " +
+                "وإنت تدوس إرسال بنفسك. أندرويد مبيسمحش بالإرسال الصامت من غير خدمة وصول، " +
+                "فدي أقصى حاجة موثوقة. محتاج إذن جهات الاتصال عشان يلاقي الرقم بالاسم، " +
+                "وجهات اتصالك مبتطلعش من الموبايل.",
+            color = TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp
+        )
+        PermissionRow(
+            granted = granted,
+            grantedText = "إذن جهات الاتصال مفعّل ✓",
+            requestText = "فعّل إذن جهات الاتصال",
+            accentColor = accentColor,
+            onClick = { launcher.launch(Manifest.permission.READ_CONTACTS) }
+        )
+    }
+}
+
+@Composable
+private fun NotificationsCard(accentColor: Color) {
+    val context = LocalContext.current
+    var enabled by remember { mutableStateOf(AssistantPrefs.notificationsEnabled) }
+    var accessGranted by remember {
+        mutableStateOf(
+            NotificationManagerCompat.getEnabledListenerPackages(context)
+                .contains(context.packageName)
+        )
+    }
+    var inbox by remember { mutableStateOf(NotificationInbox.items()) }
+    LaunchedEffect(Unit) {
+        accessGranted = NotificationManagerCompat
+            .getEnabledListenerPackages(context)
+            .contains(context.packageName)
+        inbox = NotificationInbox.items()
+        enabled = AssistantPrefs.notificationsEnabled
+    }
+
+    AssistantCard(title = "قراءة الإشعارات المهمة") {
+        Text(
+            text = "لو فعّلتها، كائني هيقرا بصوت رسايل واتساب والمكالمات الفائتة بس وهو نايم، " +
+                "وتقدر تسأله «فيه إشعارات إيه». الخصوصية بصراحة: الإشعارات بتتقرا على الموبايل بس " +
+                "ومبتتبعتش لأي سيرفر، وآخر ١٠ محفوظة هنا وتمسحها وقت ما تحب.",
+            color = TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(text = "اقرا الإشعارات المهمة بصوت", color = TextPrimary, fontSize = 14.sp)
+                Text(
+                    text = "واتساب ومكالمات فائتة بس، وهو نايم ومش بيكلمك",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = {
+                    enabled = it
+                    AssistantPrefs.notificationsEnabled = it
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color(0xFF001C1A),
+                    checkedTrackColor = accentColor,
+                    uncheckedTrackColor = SurfaceElevated,
+                    uncheckedThumbColor = TextSecondary
+                )
+            )
+        }
+        PermissionRow(
+            granted = accessGranted,
+            grantedText = "إذن الوصول للإشعارات مفعّل ✓",
+            requestText = "افتح إعدادات أندرويد وفعّل كائني في الوصول للإشعارات",
+            accentColor = accentColor,
+            onClick = {
+                try {
+                    context.startActivity(
+                        Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        )
+        if (inbox.isNotEmpty()) {
+            Text(text = "آخر إشعارات مهمة:", color = TextPrimary, fontSize = 13.sp)
+            inbox.takeLast(5).reversed().forEach { item ->
+                Text(text = "• ${item.spoken}", color = TextSecondary, fontSize = 12.sp)
+            }
+            TextButton(onClick = {
+                NotificationInbox.clear()
+                inbox = emptyList()
+            }) {
+                Text(text = "امسح الإشعارات المحفوظة", color = ErrorAmber, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmartHomeCard(accentColor: Color) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var baseUrl by remember { mutableStateOf(AssistantPrefs.haBaseUrl) }
+    var token by remember { mutableStateOf(AssistantPrefs.haToken) }
+    var vacuumEntity by remember { mutableStateOf(AssistantPrefs.haVacuumEntity) }
+    var testing by remember { mutableStateOf(false) }
+    var testMessage by remember { mutableStateOf<String?>(null) }
+    var testOk by remember { mutableStateOf(false) }
+
+    AssistantCard(title = "البيت الذكي والمكنسة") {
+        Text(
+            text = "مكنستك Roborock Qrevo: قوله «شغل المكنسة» أو «وقف المكنسة» أو «رجع المكنسة مكانها» " +
+                "فيفتح تطبيق Roborock على طول وتدوس بدء من هناك. الحقيقة: مفيش تحكم مباشر موثوق " +
+                "في المكنسة من تطبيق تاني من غير وسيط. التحكم الكامل بصوتك من غير ما تلمس الموبايل " +
+                "محتاج Home Assistant يتركب على كمبيوتر أو راسبيري شغال في البيت، ودي خطوة اختيارية بعدين.",
+            color = TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp
+        )
+        OutlinedButton(
+            onClick = {
+                val pm = context.packageManager
+                val launch = pm.getLaunchIntentForPackage("com.roborock.smart")
+                    ?: pm.getLaunchIntentForPackage("com.xiaomi.smarthome")
+                if (launch != null) {
+                    try {
+                        context.startActivity(launch)
+                    } catch (_: Exception) {
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            border = androidx.compose.foundation.BorderStroke(
+                1.dp, accentColor.copy(alpha = 0.5f)
+            )
+        ) {
+            Text(text = "افتح تطبيق المكنسة Roborock", color = accentColor, fontSize = 13.sp)
+        }
+        Text(
+            text = "لو ركبت Home Assistant بعدين: من إعداداته ضيف تكامل Roborock وسجل بحسابك، " +
+                "وبعدين من بروفايلك اعمل Long-Lived Access Token وحط العنوان والتوكن هنا. " +
+                "ساعتها «شغل المكنسة» و«شغل النور» هيتنفذوا بصوتك على طول.",
+            color = TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp
+        )
+        OutlinedTextField(
+            value = baseUrl,
+            onValueChange = {
+                baseUrl = it
+                AssistantPrefs.haBaseUrl = it
+                testMessage = null
+            },
+            label = { Text("عنوان Home Assistant") },
+            placeholder = { Text("http://192.168.1.10:8123") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            colors = assistantFieldColors(accentColor),
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = token,
+            onValueChange = {
+                token = it
+                AssistantPrefs.haToken = it
+                testMessage = null
+            },
+            label = { Text("توكن Home Assistant") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            colors = assistantFieldColors(accentColor),
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = vacuumEntity,
+            onValueChange = {
+                vacuumEntity = it
+                AssistantPrefs.haVacuumEntity = it
+            },
+            label = { Text("اسم كيان المكنسة (اختياري)") },
+            placeholder = { Text("vacuum.roborock_qrevo") },
+            singleLine = true,
+            colors = assistantFieldColors(accentColor),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Button(
+            onClick = {
+                testing = true
+                testMessage = null
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        HomeAssistantClient.testConnection(baseUrl, token)
+                    }
+                    testing = false
+                    when (result) {
+                        is HomeAssistantClient.Result.Ok -> {
+                            testOk = true
+                            testMessage = result.message
+                        }
+                        is HomeAssistantClient.Result.Failed -> {
+                            testOk = false
+                            testMessage = result.message
+                        }
+                    }
+                }
+            },
+            enabled = !testing && baseUrl.isNotBlank() && token.isNotBlank(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = accentColor,
+                contentColor = Color(0xFF001C1A)
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (testing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    color = Color(0xFF001C1A),
+                    strokeWidth = 2.dp
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+            Text(text = "اختبر توصيلة Home Assistant", fontWeight = FontWeight.SemiBold)
+        }
+        testMessage?.let { message ->
+            Text(
+                text = message,
+                color = if (testOk) accentColor else ErrorAmber,
+                fontSize = 12.sp,
+                lineHeight = 17.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun AssistantCard(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(SurfaceDark)
+            .border(1.dp, BorderSubtle, RoundedCornerShape(18.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = title,
+            color = TextPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        content()
+    }
+}
+
+@Composable
+private fun PermissionRow(
+    granted: Boolean,
+    grantedText: String,
+    requestText: String,
+    accentColor: Color,
+    onClick: () -> Unit
+) {
+    OutlinedButton(
+        onClick = onClick,
+        colors = ButtonDefaults.outlinedButtonColors(
+            contentColor = if (granted) accentColor else ErrorAmber
+        ),
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            (if (granted) accentColor else ErrorAmber).copy(alpha = 0.5f)
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Icon(
+            imageVector = if (granted) Icons.Rounded.Check else Icons.Rounded.Key,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(text = if (granted) grantedText else requestText, fontSize = 13.sp)
+    }
+}
+
+@Composable
+private fun assistantFieldColors(accentColor: Color) = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = accentColor,
+    unfocusedBorderColor = BorderSubtle,
+    focusedLabelColor = accentColor,
+    unfocusedLabelColor = TextSecondary,
+    cursorColor = accentColor,
+    focusedTextColor = TextPrimary,
+    unfocusedTextColor = TextPrimary,
+    focusedContainerColor = SurfaceElevated,
+    unfocusedContainerColor = SurfaceElevated
+)

@@ -1,6 +1,5 @@
 package com.kaeni.assistant.ai
 
-import android.util.Base64
 import com.kaeni.assistant.actions.PhoneAction
 import com.kaeni.assistant.actions.PhoneActionExecutor
 import com.kaeni.assistant.model.AiProvider
@@ -25,11 +24,6 @@ sealed class AiResult {
 sealed class ModelsResult {
     data class Success(val models: List<String>) : ModelsResult()
     data class Error(val userMessage: String) : ModelsResult()
-}
-
-sealed class TtsAudioResult {
-    data class Success(val wavBytes: ByteArray) : TtsAudioResult()
-    data class Error(val userMessage: String) : TtsAudioResult()
 }
 
 /**
@@ -260,110 +254,6 @@ object AiClient {
             userPrompt = "قولي أهلاً بالعامية المصرية في جملة قصيرة جداً.",
             reportErrors = true
         )
-    }
-
-    /**
-     * Synthesizes natural Egyptian Arabic speech using Gemini 3.8 TTS (/v1beta/interactions).
-     * Returns complete RIFF WAV bytes (24 kHz, 16-bit mono PCM) ready for Android MediaPlayer.
-     */
-    suspend fun synthesizeSpeech(
-        settings: KaeniSettings,
-        text: String
-    ): TtsAudioResult = withContext(Dispatchers.IO) {
-        val key = sanitizeApiKey(settings.apiKey)
-        if (key.isEmpty()) {
-            return@withContext TtsAudioResult.Error("لسه مفيش مفتاح API لصوت Gemini.")
-        }
-        val cleanText = cleanForSpeech(text)
-        if (cleanText.isBlank()) {
-            return@withContext TtsAudioResult.Error("النص فاضي.")
-        }
-
-        val base = if (settings.provider == AiProvider.GEMINI) {
-            settings.baseUrl.trimEnd('/').ifBlank { AiProvider.GEMINI.defaultBaseUrl }
-        } else {
-            AiProvider.GEMINI.defaultBaseUrl
-        }
-        val model = settings.geminiTtsModel.trim()
-            .removePrefix("models/")
-            .ifBlank { KaeniSettings.DEFAULT_TTS_MODEL }
-        val voice = settings.geminiTtsVoice.trim().ifBlank { "Achird" }
-        val style = settings.geminiTtsStyle.trim().ifBlank { KaeniSettings.DEFAULT_TTS_STYLE }
-
-        val endpoint = "$base/v1beta/interactions"
-        val payload = JSONObject().apply {
-            put("model", model)
-            put(
-                "input",
-                JSONArray().put(
-                    JSONObject()
-                        .put("type", "user_input")
-                        .put(
-                            "content",
-                            JSONArray().put(
-                                JSONObject()
-                                    .put("type", "text")
-                                    .put("text", cleanText)
-                                    .put(
-                                        "annotations",
-                                        JSONArray().put(
-                                            JSONObject()
-                                                .put("type", "speech_metadata")
-                                                .put("style", style)
-                                        )
-                                    )
-                            )
-                        )
-                )
-            )
-            put("response_format", JSONObject().put("type", "audio"))
-            put(
-                "generation_config",
-                JSONObject().put(
-                    "speech_config",
-                    JSONArray().put(JSONObject().put("voice", voice))
-                )
-            )
-        }
-
-        try {
-            UsageCounter.record(UsageCounter.PROVIDER_GEMINI_TTS)
-            val responseText = postJson(
-                urlStr = endpoint,
-                headers = mapOf("x-goog-api-key" to key),
-                payload = payload.toString()
-            )
-            val json = JSONObject(responseText)
-            var base64Audio = ""
-            val steps = json.optJSONArray("steps")
-            if (steps != null) {
-                for (i in 0 until steps.length()) {
-                    val step = steps.optJSONObject(i) ?: continue
-                    if (step.optString("type") != "model_output") continue
-                    val content = step.optJSONArray("content") ?: continue
-                    for (j in 0 until content.length()) {
-                        val item = content.optJSONObject(j) ?: continue
-                        if (item.optString("type") == "audio") {
-                            val d = item.optString("data").orEmpty()
-                            if (d.isNotBlank()) base64Audio = d
-                        }
-                    }
-                }
-            }
-            if (base64Audio.isBlank()) {
-                return@withContext TtsAudioResult.Error("Gemini TTS مرجّعش ملف صوت.")
-            }
-            val wavBytes = Base64.decode(base64Audio, Base64.DEFAULT)
-            TtsAudioResult.Success(wavBytes)
-        } catch (_: UnknownHostException) {
-            TtsAudioResult.Error("مفيش نت لتوليد الصوت المصري.")
-        } catch (_: SocketTimeoutException) {
-            TtsAudioResult.Error("توليد الصوت أخد وقت طويل.")
-        } catch (e: HttpStatusException) {
-            TtsAudioResult.Error(mapHttpError(e.code, e.body))
-        } catch (e: Exception) {
-            TtsAudioResult.Error("مشكلة في صوت Gemini: ${e.localizedMessage ?: "خطأ غير معروف"}")
-        }
     }
 
     /**
@@ -694,22 +584,27 @@ object AiClient {
                 "ممنوع الفصحى وكلمات زي الآن وماذا ولماذا وسوف ولقد وأريد. " +
                 "من غير تنسيق أو قوائم أو إيموجي، لأن ردك بيتقال بصوت."
         }
+        // On-device memory, hard-capped (~400 chars): enough for the
+        // reply to feel personal, never enough to burn the free keys.
+        val memory = com.kaeni.assistant.data.MemoryStore.promptSnippet()
+        val withMemory = if (memory.isBlank()) base else "$base\n$memory"
         if (!settings.phoneActionsEnabled || !looksLikePhoneCommand(userPrompt)) {
-            return base
+            return withMemory
         }
         val actionsDoc = "لو طلب تنفيذ أمر على الموبايل، ردك القصير وبعده تاج واحد: " +
             "[[ACTION:{\"type\":\"OPEN_APP\",\"app\":\"اسم البرنامج\"}]] أو " +
             "OPEN_MAP مع query وnavigate، أو OPEN_UBER مع destination، أو " +
             "SET_ALARM مع hour وminute، أو SET_TIMER مع seconds، أو " +
             "YOUTUBE_SEARCH أو WEB_SEARCH مع query، أو DIAL_NUMBER مع phone، أو " +
-            "OPEN_WHATSAPP مع phone وtext. متضيفش تاج إلا لو طلب تنفيذ فعلاً."
-        return "$base\n$actionsDoc"
+            "OPEN_WHATSAPP مع phone وtext، أو WHATSAPP_TO_NAME مع name وtext، أو " +
+            "VACUUM مع command وقيمتها start أو stop أو dock. متضيفش تاج إلا لو طلب تنفيذ فعلاً."
+        return "$withMemory\n$actionsDoc"
     }
 
     private fun looksLikePhoneCommand(userPrompt: String): Boolean {
         val p = userPrompt
         return listOf(
-            "افتح", "شغل", "وديني", "وصلني", "اتصل", "كلم", "واتساب",
+            "افتح", "شغل", "وديني", "وصلني", "اتصل", "كلم", "واتساب", "ابعت", "مكنسة",
             "يوتيوب", "خريطة", "خريطه", "أوبر", "اوبر", "منبه", "تايمر",
             "دور على", "دور علي", "ابحث", "روح بيا", "عايز أروح", "عايز اروح"
         ).any { p.contains(it) }

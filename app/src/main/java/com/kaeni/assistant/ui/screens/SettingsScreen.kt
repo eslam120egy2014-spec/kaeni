@@ -76,10 +76,9 @@ import com.kaeni.assistant.ai.AiResult
 import com.kaeni.assistant.ai.ModelsResult
 import com.kaeni.assistant.ai.UsageCounter
 import com.kaeni.assistant.model.AiProvider
-import com.kaeni.assistant.model.EdgeVoicePresets
-import com.kaeni.assistant.model.GeminiVoicePresets
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.KaeniUiState
+import com.kaeni.assistant.model.VoiceEngine
 import com.kaeni.assistant.wake.WakePhrase
 import com.kaeni.assistant.ui.theme.AccentOptions
 import com.kaeni.assistant.ui.theme.BorderSubtle
@@ -107,7 +106,9 @@ fun SettingsScreen(
     canUseFullScreenIntent: Boolean,
     onUpdateSettings: ((KaeniSettings) -> KaeniSettings) -> Unit,
     onBack: () -> Unit,
-    onTestVoice: () -> Unit,
+    onTestVoice: (VoiceEngine) -> Unit,
+    onDownloadOfflineVoice: () -> Unit,
+    onDeleteOfflineVoice: () -> Unit,
     onClearHistory: () -> Unit,
     onToggleService: (Boolean) -> Unit,
     onRequestBatteryExemption: () -> Unit,
@@ -414,7 +415,7 @@ fun SettingsScreen(
                         }
 
                         OutlinedButton(
-                            onClick = onTestVoice,
+                            onClick = { onTestVoice(settings.voiceEngine) },
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = accentColor),
                             border = androidx.compose.foundation.BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
                         ) {
@@ -1049,190 +1050,179 @@ fun SettingsScreen(
                     )
                 }
 
-                // 5. Voice Tuning (device TTS default/free, Gemini TTS opt-in)
+                // 5. Voice: offline Egyptian model or device voice only.
+                // No Microsoft/Edge voice and no cloud TTS anymore.
                 SettingsCard(title = "الصوت") {
                     Text(
                         text = "المحرّك الحالي: ${uiState.activeVoiceEngineLabel}",
                         color = accentColor,
                         fontSize = 12.sp
                     )
-
-                    SettingSwitchRow(
-                        title = "صوت مصري طبيعي مجاني (شاكر / سلمى)",
-                        subtitle = "أصوات مصرية حقيقية ar-EG من خدمة مايكروسوفت إيدج: من غير مفتاح ومن غير حد استخدام ومن غير تحميل نموذج، بس محتاجة نت. دي خدمة غير رسمية وممكن تقف أو تتغير في أي وقت، ولو مفيش نت كائني بيكلمك بصوت الجهاز على طول. الجمل اللي اتقالت قبل كده بتتخزن على الموبايل وبتتقال من غير نت.",
-                        checked = settings.useEdgeTts,
-                        accentColor = accentColor,
-                        onCheckedChange = { v -> onUpdateSettings { it.copy(useEdgeTts = v) } }
+                    Text(
+                        text = "الصوت المصري الأوفلاين بيشتغل على الموبايل نفسه: " +
+                            "من غير نت ومن غير مفتاح ومن غير حد استخدام، بعد ما " +
+                            "ينزل مرة واحدة (حوالي ٢٧ ميجا). قبل ما ينزل، أو لو " +
+                            "معرفش ينطق جملة، كائني بيكلمك بصوت الجهاز.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
                     )
 
-                    if (settings.useEdgeTts) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            EdgeVoicePresets.forEach { preset ->
-                                val selected = settings.edgeVoice == preset.id
-                                Text(
-                                    text = preset.label,
-                                    color = if (selected) accentColor else TextSecondary,
-                                    fontSize = 12.sp,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(if (selected) accentColor.copy(alpha = 0.14f) else SurfaceElevated)
-                                        .border(
-                                            1.dp,
-                                            if (selected) accentColor.copy(alpha = 0.5f) else BorderSubtle,
-                                            RoundedCornerShape(50)
-                                        )
-                                        .clickable { onUpdateSettings { it.copy(edgeVoice = preset.id) } }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = onTestVoice,
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = accentColor),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
+                    if (uiState.offlineVoiceDownloading) {
+                        Text(
+                            text = "بينزّل… ${(uiState.offlineVoiceProgress * 100).roundToInt()}٪",
+                            color = accentColor,
+                            fontSize = 13.sp
+                        )
+                        androidx.compose.material3.LinearProgressIndicator(
+                            progress = { uiState.offlineVoiceProgress },
+                            color = accentColor,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else if (!uiState.offlineVoiceDownloaded) {
+                        Button(
+                            onClick = onDownloadOfflineVoice,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = accentColor,
+                                contentColor = OledBlack
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("اسمع عينة الصوت المصري", fontSize = 13.sp)
-                        }
-                        if (uiState.errorMessage.isNotBlank()) {
                             Text(
-                                text = uiState.errorMessage,
-                                color = ErrorAmber,
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(ErrorAmber.copy(alpha = 0.10f))
-                                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                                "حمّل الصوت المصري الأوفلاين (حوالي ٢٧ ميجا)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
                             )
                         }
-                    }
-                    if (settings.provider == AiProvider.GEMINI) {
-                        SettingSwitchRow(
-                            title = "صوت مصري طبيعي من Gemini (اختياري)",
-                            subtitle = "الافتراضي صوت الجهاز المجاني ومبيستهلكش أي حد. صوت Gemini طبيعي أكتر بس كل رد بيخصم من حد مفتاح جوجل المجاني وبيخلصه بسرعة، فسيبه مقفول لو عايز صفر تكلفة.",
-                            checked = settings.useGeminiTts,
-                            accentColor = accentColor,
-                            onCheckedChange = { v -> onUpdateSettings { it.copy(useGeminiTts = v) } }
-                        )
-
-                        if (settings.useGeminiTts) {
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                text = "اختار نبرة الصوت",
-                                color = TextSecondary,
+                                text = "الصوت الأوفلاين موجود على الموبايل",
+                                color = accentColor,
                                 fontSize = 12.sp
                             )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                GeminiVoicePresets.forEach { preset ->
-                                    val selected = settings.geminiTtsVoice == preset.id
-                                    Text(
-                                        text = "${preset.label} (${preset.id})",
-                                        color = if (selected) accentColor else TextSecondary,
-                                        fontSize = 12.sp,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(50))
-                                            .background(if (selected) accentColor.copy(alpha = 0.14f) else SurfaceElevated)
-                                            .border(
-                                                1.dp,
-                                                if (selected) accentColor.copy(alpha = 0.5f) else BorderSubtle,
-                                                RoundedCornerShape(50)
-                                            )
-                                            .clickable { onUpdateSettings { it.copy(geminiTtsVoice = preset.id) } }
-                                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
-                                }
+                            TextButton(onClick = onDeleteOfflineVoice) {
+                                Text("امسحه من الموبايل", fontSize = 12.sp, color = ErrorAmber)
                             }
+                        }
+                    }
+                    if (uiState.offlineVoiceMessage.isNotBlank()) {
+                        Text(
+                            text = uiState.offlineVoiceMessage,
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                listOf(
-                                    KaeniSettings.DEFAULT_TTS_MODEL to "سريع (Flash-Lite)",
-                                    KaeniSettings.STUDIO_TTS_MODEL to "أعلى جودة (Flash)"
-                                ).forEach { (modelId, label) ->
-                                    val selected = settings.geminiTtsModel == modelId
-                                    FilterChip(
-                                        selected = selected,
-                                        onClick = { onUpdateSettings { it.copy(geminiTtsModel = modelId) } },
-                                        label = { Text(label, fontSize = 12.sp) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = accentColor.copy(alpha = 0.20f),
-                                            selectedLabelColor = accentColor,
-                                            containerColor = SurfaceElevated,
-                                            labelColor = TextSecondary
-                                        ),
-                                        border = FilterChipDefaults.filterChipBorder(
-                                            enabled = true,
-                                            selected = selected,
-                                            selectedBorderColor = accentColor.copy(alpha = 0.7f),
-                                            borderColor = BorderSubtle
-                                        )
-                                    )
-                                }
-                            }
-
-                            OutlinedButton(
-                                onClick = onTestVoice,
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = accentColor),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("اسمع تجربة الصوت المصري", fontSize = 13.sp)
-                            }
-                            if (uiState.errorMessage.isNotBlank()) {
-                                Text(
-                                    text = uiState.errorMessage,
-                                    color = ErrorAmber,
-                                    fontSize = 12.sp,
-                                    lineHeight = 17.sp,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(ErrorAmber.copy(alpha = 0.10f))
-                                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                    Text(
+                        text = "اختار الصوت",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    VoiceEngine.entries.forEach { engine ->
+                        val selected = settings.voiceEngine == engine
+                        val needsDownload = engine != VoiceEngine.DEVICE &&
+                            !uiState.offlineVoiceDownloaded
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (selected) accentColor.copy(alpha = 0.14f)
+                                    else SurfaceElevated
                                 )
+                                .border(
+                                    1.dp,
+                                    if (selected) accentColor.copy(alpha = 0.5f)
+                                    else BorderSubtle,
+                                    RoundedCornerShape(12.dp)
+                                )
+                                .clickable {
+                                    onUpdateSettings { it.copy(voiceEngine = engine) }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = engine.label,
+                                    color = if (selected) accentColor else TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) {
+                                        FontWeight.Bold
+                                    } else {
+                                        FontWeight.Normal
+                                    }
+                                )
+                                if (needsDownload) {
+                                    Text(
+                                        text = "هيشتغل بعد ما تحمّل الصوت، ولحد كده صوت الجهاز",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { onTestVoice(engine) },
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = accentColor
+                                ),
+                                border = androidx.compose.foundation.BorderStroke(
+                                    1.dp, accentColor.copy(alpha = 0.5f)
+                                )
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.VolumeUp,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("عينة", fontSize = 12.sp)
                             }
                         }
                     }
-
-                    if (!settings.useGeminiTts || settings.provider != AiProvider.GEMINI) {
-                        if (uiState.ttsLocaleLabel.isNotBlank()) {
-                            Text(
-                                text = "صوت الجهاز الاحتياطي: ${uiState.ttsLocaleLabel}",
-                                color = TextSecondary,
-                                fontSize = 12.sp
-                            )
-                        }
-                        SettingSlider(
-                            label = "سرعة الكلام",
-                            valueText = String.format("%.2fx", settings.speechRate),
-                            value = settings.speechRate,
-                            range = 0.7f..1.4f,
-                            accentColor = accentColor,
-                            onValueChange = { v -> onUpdateSettings { it.copy(speechRate = v) } }
-                        )
-                        SettingSlider(
-                            label = "نبرة الصوت (Pitch)",
-                            valueText = String.format("%.2fx", settings.speechPitch),
-                            value = settings.speechPitch,
-                            range = 0.75f..1.4f,
-                            accentColor = accentColor,
-                            onValueChange = { v -> onUpdateSettings { it.copy(speechPitch = v) } }
+                    if (uiState.errorMessage.isNotBlank()) {
+                        Text(
+                            text = uiState.errorMessage,
+                            color = ErrorAmber,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ErrorAmber.copy(alpha = 0.10f))
+                                .padding(horizontal = 10.dp, vertical = 7.dp)
                         )
                     }
-
+                    if (uiState.ttsLocaleLabel.isNotBlank()) {
+                        Text(
+                            text = "صوت الجهاز: ${uiState.ttsLocaleLabel}",
+                            color = TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    SettingSlider(
+                        label = "سرعة الكلام",
+                        valueText = String.format("%.2fx", settings.speechRate),
+                        value = settings.speechRate,
+                        range = 0.7f..1.4f,
+                        accentColor = accentColor,
+                        onValueChange = { v -> onUpdateSettings { it.copy(speechRate = v) } }
+                    )
+                    SettingSlider(
+                        label = "نبرة صوت الجهاز (Pitch)",
+                        valueText = String.format("%.2fx", settings.speechPitch),
+                        value = settings.speechPitch,
+                        range = 0.75f..1.4f,
+                        accentColor = accentColor,
+                        onValueChange = { v -> onUpdateSettings { it.copy(speechPitch = v) } }
+                    )
                     SettingSlider(
                         label = "الانتظار قبل الرجوع للنوم",
                         valueText = String.format("%.1f ثانية", settings.returnToSleepDelayMs / 1000f),
@@ -1288,6 +1278,10 @@ fun SettingsScreen(
                         }
                     }
                 }
+
+                // Assistant extras: memory, WhatsApp by name,
+                // notifications, Roborock / smart home.
+                AssistantSettingsCards(accentColor)
 
                 // Start/Return CTA
                 Button(
