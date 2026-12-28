@@ -93,7 +93,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private var micRecheckRunnable: Runnable? = null
     private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
         override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
-            val otherRecording = configs.any { it.clientUid != android.os.Process.myUid() }
+            val otherRecording = configs.any { cfg -> runCatching { AudioRecordingConfiguration::class.java.getMethod("getClientUid").invoke(cfg) as? Int }.getOrNull()?.let { it != android.os.Process.myUid() } ?: false }
             if (otherRecording != micBusyByOther) {
                 micBusyByOther = otherRecording
                 mainHandler.post {
