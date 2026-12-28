@@ -56,6 +56,11 @@ data class KaeniSettings(
     val geminiTtsModel: String = DEFAULT_TTS_MODEL,
     val geminiTtsVoice: String = "Achird",
     val geminiTtsStyle: String = DEFAULT_TTS_STYLE,
+    // False only when the user explicitly stopped the service (Settings
+    // toggle or the notification stop button). Lets the app tell a MIUI
+    // background kill apart from a deliberate stop, so it can revive the
+    // service on resume / task removal without fighting the user.
+    val serviceEnabledByUser: Boolean = true,
     val wakeWordEnabled: Boolean = false,
     val wakeWords: String = "كائني,يا كائني,اصحى",
     val wakeScreenOnCall: Boolean = true,

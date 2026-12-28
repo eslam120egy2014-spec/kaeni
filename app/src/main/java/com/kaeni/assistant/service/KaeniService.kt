@@ -1,12 +1,15 @@
 package com.kaeni.assistant.service
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
@@ -92,6 +95,32 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private val conversationHistory = ArrayDeque<ChatMessage>()
     private var lastInteractionTimeMs = 0L
 
+    /**
+     * Pressing the power button (or MIUI locking the phone) can silently
+     * kill the SpeechRecognizer session without an error callback, which
+     * would stall the wake-word loop until the app is opened again.
+     * Restart the loop whenever the screen turns off or back on.
+     */
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (isDestroyed) return
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF,
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT -> {
+                    syncWakeWordCpuLock()
+                    if (KaeniStateHolder.uiState.value.robotState == RobotState.SLEEPING) {
+                        // Drop any half-dead recognizer session first.
+                        if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
+                            stopRecognitionInternal()
+                        }
+                        maybeScheduleWakeWord()
+                    }
+                }
+            }
+        }
+    }
+
     private enum class RecognitionMode {
         NONE,
         COMMAND,
@@ -114,6 +143,14 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
         syncWakeWordCpuLock()
         maybeScheduleWakeWord()
+        try {
+            registerReceiver(screenStateReceiver, IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            })
+        } catch (_: Exception) {
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -122,6 +159,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             ACTION_WAKE -> wakeAndListen()
             ACTION_SLEEP -> goToSleep(clearError = true)
             ACTION_STOP -> {
+                // Deliberate stop from the notification: remember it so
+                // the revive-on-resume / task-removed logic stays out.
+                settingsRepo.update { it.copy(serviceEnabledByUser = false) }
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -137,8 +177,49 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * Swiping Kaeni away from Recents on MIUI/HyperOS kills the process
+     * despite the foreground service. If the user never stopped Kaeni
+     * deliberately, bring the service back a second later. Starting a
+     * foreground service from the background is allowed here because the
+     * battery exemption / overlay permission (Settings → «التشغيل
+     * والموبايل مقفول») exempt the app from that restriction; without
+     * them the restart may be refused and Kaeni revives on next open.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!isDestroyed && settingsRepo.settings.value.serviceEnabledByUser) {
+            try {
+                val restartIntent = Intent(this, KaeniService::class.java)
+                    .setAction(ACTION_START)
+                val pending = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    PendingIntent.getForegroundService(
+                        this, 10, restartIntent,
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
+                } else {
+                    PendingIntent.getService(
+                        this, 10, restartIntent,
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
+                }
+                val alarmManager = getSystemService(ALARM_SERVICE) as AlarmManager
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    System.currentTimeMillis() + 1000L,
+                    pending
+                )
+            } catch (_: Exception) {
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         isDestroyed = true
+        try {
+            unregisterReceiver(screenStateReceiver)
+        } catch (_: Exception) {
+        }
         cancelScheduledRunnables()
         activeAiJob?.cancel()
         activeTtsJob?.cancel()
@@ -1011,10 +1092,18 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
         fun sendAction(context: Context, action: String) {
             val intent = Intent(context, KaeniService::class.java).setAction(action)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Exception) {
+                // Android 12+ can refuse a background foreground-service
+                // start (ForegroundServiceStartNotAllowedException) when
+                // the app has neither the battery exemption nor the
+                // overlay permission. Never crash over it: Kaeni revives
+                // next time the app is opened.
             }
         }
     }

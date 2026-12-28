@@ -99,12 +99,15 @@ fun SettingsScreen(
     uiState: KaeniUiState,
     accentColor: Color,
     isBatteryUnrestricted: Boolean,
+    canDrawOverlays: Boolean,
     onUpdateSettings: ((KaeniSettings) -> KaeniSettings) -> Unit,
     onBack: () -> Unit,
     onTestVoice: () -> Unit,
     onClearHistory: () -> Unit,
     onToggleService: (Boolean) -> Unit,
-    onRequestBatteryExemption: () -> Unit
+    onRequestBatteryExemption: () -> Unit,
+    onRequestOverlayPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
@@ -520,7 +523,7 @@ fun SettingsScreen(
                 }
 
                 // 2. Wake & Service options
-                SettingsCard(title = "التصحية والشغل والموبايل مقفول") {
+                SettingsCard(title = "التشغيل والموبايل مقفول") {
                     SettingSwitchRow(
                         title = "خدمة الخلفية (Foreground Service)",
                         subtitle = if (uiState.isServiceRunning) "شغالة دلوقتي عشان كائني يفضل جاهز" else "متوقفة",
@@ -557,34 +560,43 @@ fun SettingsScreen(
                         )
                     }
 
-                    OutlinedButton(
-                        onClick = onRequestBatteryExemption,
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = if (isBatteryUnrestricted) accentColor else ErrorAmber
-                        ),
-                        border = androidx.compose.foundation.BorderStroke(
-                            1.dp,
-                            (if (isBatteryUnrestricted) accentColor else ErrorAmber).copy(alpha = 0.5f)
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = if (isBatteryUnrestricted) Icons.Rounded.Check else Icons.Rounded.Key,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isBatteryUnrestricted) {
-                                "مستثنى من توفير البطارية ✓"
-                            } else {
-                                "السماح بالعمل بدون إيقاف (الموبايل مقفول)"
-                            },
-                            fontSize = 13.sp
-                        )
-                    }
                     Text(
-                        text = "عشان يفضل شغال والموبايل مقفول على المكتب: فعّل كلمة التنبيه + استثناء توفير البطارية. أو سيب الموبايل على شاشة كائني السوداء ودوس عليه في أي وقت.",
+                        text = "عشان كائني يفضل صاحي ويسمعك والموبايل مقفول، خصوصاً على شاومي (MIUI/HyperOS بيقتل التطبيقات في الخلفية)، اعمل الخطوات دي مرة واحدة:",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+
+                    PermissionButton(
+                        granted = isBatteryUnrestricted,
+                        grantedText = "١- مستثنى من توفير البطارية ✓",
+                        requestText = "١- السماح بالعمل بدون إيقاف (استثناء البطارية)",
+                        accentColor = accentColor,
+                        onClick = onRequestBatteryExemption
+                    )
+
+                    PermissionButton(
+                        granted = canDrawOverlays,
+                        grantedText = "٢- الظهور فوق التطبيقات مفعّل ✓",
+                        requestText = "٢- السماح بالظهور فوق التطبيقات وفوق شاشة القفل",
+                        accentColor = accentColor,
+                        onClick = onRequestOverlayPermission
+                    )
+
+                    PermissionButton(
+                        granted = false,
+                        grantedText = "",
+                        requestText = "٣- فتح إعدادات التطبيق (بدء تلقائي + بطارية بدون قيود)",
+                        accentColor = accentColor,
+                        onClick = onOpenAppSettings
+                    )
+
+                    Text(
+                        text = "في صفحة إعدادات التطبيق اللي هتفتح من الزرار التالت:\n" +
+                            "• فعّل «البدء التلقائي» (Autostart) لو موجود.\n" +
+                            "• ادخل «البطارية» أو «توفير البطارية» واختار «بدون قيود» (No restrictions).\n" +
+                            "• ومتشيلش كائني من الشاشات الأخيرة (Recents) وانت عايزه صاحي، ولو شيلته هيرجع لوحده طالما الخطوات اللي فوق معمولة.\n" +
+                            "بعدها فعّل كلمة التنبيه فوق، واقفل الموبايل بزرار الباور وناديه: «يا كائني». أو سيب الموبايل على شاشة كائني السوداء ودوس عليه في أي وقت.",
                         color = TextSecondary,
                         fontSize = 11.sp,
                         lineHeight = 16.sp
@@ -887,6 +899,40 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(24.dp))
             }
         }
+    }
+}
+
+/** Full-width permission row: amber with a key while missing,
+ *  accent with a check once granted. */
+@Composable
+private fun PermissionButton(
+    granted: Boolean,
+    grantedText: String,
+    requestText: String,
+    accentColor: Color,
+    onClick: () -> Unit
+) {
+    OutlinedButton(
+        onClick = onClick,
+        colors = ButtonDefaults.outlinedButtonColors(
+            contentColor = if (granted) accentColor else ErrorAmber
+        ),
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            (if (granted) accentColor else ErrorAmber).copy(alpha = 0.5f)
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Icon(
+            imageVector = if (granted) Icons.Rounded.Check else Icons.Rounded.Key,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = if (granted) grantedText else requestText,
+            fontSize = 13.sp
+        )
     }
 }
 

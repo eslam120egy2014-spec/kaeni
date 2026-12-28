@@ -1,6 +1,7 @@
 package com.kaeni.assistant
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -39,11 +40,13 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var settingsRepo: SettingsRepository
     private var batteryExemptState = mutableStateOf(false)
+    private var overlayAllowedState = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsRepo = SettingsRepository.getInstance(this)
         batteryExemptState.value = isIgnoringBatteryOptimizations()
+        overlayAllowedState.value = Settings.canDrawOverlays(this)
 
         configureAodWindow()
 
@@ -52,6 +55,7 @@ class MainActivity : ComponentActivity() {
             val uiState by KaeniStateHolder.uiState.collectAsStateWithLifecycle()
             val accentColor = remember(settings.accentHex) { parseHexColor(settings.accentHex) }
             val isBatteryUnrestricted by batteryExemptState
+            val canDrawOverlays by overlayAllowedState
 
             var showSettings by rememberSaveable { mutableStateOf(false) }
             var hasMicPermission by remember { mutableStateOf(checkMicPermission()) }
@@ -117,6 +121,7 @@ class MainActivity : ComponentActivity() {
                             uiState = uiState,
                             accentColor = accentColor,
                             isBatteryUnrestricted = isBatteryUnrestricted,
+                            canDrawOverlays = canDrawOverlays,
                             onUpdateSettings = { transform ->
                                 settingsRepo.update(transform)
                                 if (uiState.isServiceRunning) {
@@ -146,6 +151,10 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onToggleService = { start ->
+                                // Remember the user's explicit choice so a
+                                // MIUI background kill can be told apart
+                                // from a deliberate stop.
+                                settingsRepo.update { it.copy(serviceEnabledByUser = start) }
                                 if (start) {
                                     if (hasMicPermission) {
                                         KaeniService.sendAction(
@@ -161,6 +170,12 @@ class MainActivity : ComponentActivity() {
                             },
                             onRequestBatteryExemption = {
                                 requestIgnoreBatteryOptimizations()
+                            },
+                            onRequestOverlayPermission = {
+                                requestOverlayPermission()
+                            },
+                            onOpenAppSettings = {
+                                openAppSettings()
                             }
                         )
                     } else {
@@ -171,6 +186,7 @@ class MainActivity : ComponentActivity() {
                             hasMicPermission = hasMicPermission,
                             onFaceTap = {
                                 if (!uiState.isServiceRunning) {
+                                    settingsRepo.update { it.copy(serviceEnabledByUser = true) }
                                     KaeniService.sendAction(this@MainActivity, KaeniService.ACTION_WAKE)
                                 } else if (uiState.robotState == RobotState.SLEEPING || uiState.robotState == RobotState.ERROR) {
                                     KaeniService.sendAction(this@MainActivity, KaeniService.ACTION_WAKE)
@@ -193,7 +209,61 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val micGranted = checkMicPermission()
         batteryExemptState.value = isIgnoringBatteryOptimizations()
+        overlayAllowedState.value = Settings.canDrawOverlays(this)
         KaeniStateHolder.update { it.copy(hasMicPermission = micGranted) }
+        dismissKeyguardIfNotSecure()
+        // MIUI/HyperOS may have killed the foreground service while the
+        // phone was locked. If the user never stopped it deliberately,
+        // revive it as soon as Kaeni is back in front.
+        if (micGranted &&
+            settingsRepo.settings.value.serviceEnabledByUser &&
+            !KaeniStateHolder.uiState.value.isServiceRunning
+        ) {
+            KaeniService.sendAction(this, KaeniService.ACTION_START)
+        }
+    }
+
+    /**
+     * Kaeni already shows over the lock screen (showWhenLocked). If the
+     * lock is just a swipe (no PIN/pattern), dismiss it so taps on the
+     * face work immediately. With a secure lock we never prompt for the
+     * PIN just to talk to the robot — the face stays usable over it.
+     */
+    private fun dismissKeyguardIfNotSecure() {
+        try {
+            val keyguard = getSystemService(KEYGUARD_SERVICE) as KeyguardManager
+            if (keyguard.isKeyguardLocked && !keyguard.isKeyguardSecure) {
+                keyguard.requestDismissKeyguard(this, null)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun requestOverlayPermission() {
+        if (Settings.canDrawOverlays(this)) return
+        try {
+            val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** App info page: on Xiaomi this is where Autostart and
+     *  Battery → No restrictions live. */
+    private fun openAppSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+        }
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean {
