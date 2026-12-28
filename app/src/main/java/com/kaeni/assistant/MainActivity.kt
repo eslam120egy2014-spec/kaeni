@@ -184,6 +184,30 @@ class MainActivity : ComponentActivity() {
                             },
                             onRequestFullScreenIntent = {
                                 requestFullScreenIntentPermission()
+                            },
+                            onEnrollWakeWord = {
+                                if (hasMicPermission) {
+                                    settingsRepo.update {
+                                        it.copy(
+                                            wakeWordEnabled = true,
+                                            serviceEnabledByUser = true
+                                        )
+                                    }
+                                    KaeniService.sendAction(
+                                        this@MainActivity,
+                                        KaeniService.ACTION_ENROLL_WAKE_WORD
+                                    )
+                                } else {
+                                    permissionLauncher.launch(
+                                        arrayOf(Manifest.permission.RECORD_AUDIO)
+                                    )
+                                }
+                            },
+                            onClearWakeTemplates = {
+                                KaeniService.sendAction(
+                                    this@MainActivity,
+                                    KaeniService.ACTION_CLEAR_WAKE_TEMPLATES
+                                )
                             }
                         )
                     } else {

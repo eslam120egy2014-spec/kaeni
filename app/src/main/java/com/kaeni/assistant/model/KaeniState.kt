@@ -61,16 +61,15 @@ data class KaeniSettings(
     // background kill apart from a deliberate stop, so it can revive the
     // service on resume / task removal without fighting the user.
     val serviceEnabledByUser: Boolean = true,
-    // Desk mode ("شاشة قفل كائني"): Kaeni IS the lock screen. The face
-    // activity stays in front with the screen on (dim, sleeping face), so
-    // the system never really locks. If the user presses Power anyway,
-    // the service brings the face back over the lock immediately.
-    // This is the only reliable way to wake by voice: SpeechRecognizer
-    // does not work with the screen off on most phones (the Google
-    // recognition service dies / errors silently), so in desk mode the
-    // screen stays on and the wake-word loop actually hears.
+    // Desk mode ("شاشة قفل كائني") is now only an OPTIONAL extra: the
+    // face stays in front with the screen on (dim). The primary way to
+    // wake Kaeni is the on-device wake-word engine (wake/WakeWordEngine)
+    // listening for «يا كائني» with the phone locked normally and the
+    // screen off. Google SpeechRecognizer still cannot do that part.
     val deskModeEnabled: Boolean = false,
     val wakeWordEnabled: Boolean = false,
+    // 0 = strict (fewer false wakes, may miss), 1 = forgiving.
+    val wakeSensitivity: Float = 0.55f,
     val wakeWords: String = "كائني,يا كائني,اصحى",
     val wakeScreenOnCall: Boolean = true,
     val phoneActionsEnabled: Boolean = true,
@@ -113,6 +112,10 @@ data class KaeniUiState(
     val isServiceRunning: Boolean = false,
     val isTtsReady: Boolean = false,
     val isWakeListening: Boolean = false,
+    val wakeTemplateCount: Int = 0,
+    val wakeEngineStatus: String = "",
+    val isEnrollingWakeWord: Boolean = false,
+    val wakeEnrollmentMessage: String = "",
     val hasMicPermission: Boolean = false,
     val ttsLocaleLabel: String = "",
     val activeVoiceEngineLabel: String = "صوت الجهاز"

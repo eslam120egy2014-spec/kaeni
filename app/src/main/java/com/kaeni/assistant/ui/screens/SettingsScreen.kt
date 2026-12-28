@@ -109,7 +109,9 @@ fun SettingsScreen(
     onRequestBatteryExemption: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
-    onRequestFullScreenIntent: () -> Unit
+    onRequestFullScreenIntent: () -> Unit,
+    onEnrollWakeWord: () -> Unit,
+    onClearWakeTemplates: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
@@ -527,8 +529,91 @@ fun SettingsScreen(
                 // 2. Wake & Service options
                 SettingsCard(title = "التشغيل والموبايل مقفول") {
                     SettingSwitchRow(
-                        title = "وضع المكتب — كائني هو شاشة القفل",
-                        subtitle = "ده الحل الأساسي. الشاشة بتفضل صاحية على وش كائني النايم بسطوع واطي، فالموبايل مبيتقفلش فعلياً وبيسمعك لما تناديه أو تدوس عليه. لو دوست باور الوش هيرجع فوق القفل على طول، ولو دوست باور تاني بسرعة هيتقفل بجد. اقفله من هنا أو من الزرار اللي تحت الوش لو عايز تقفل الموبايل عادي. الأحسن وهو على الشاحن.",
+                        title = "كلمة تنبيه صوتية — «يا كائني» والموبايل مقفول",
+                        subtitle = "ده الحل الأساسي دلوقتي: محرك سمع على الجهاز نفسه بيتعلم صوتك وانت بتقول «يا كائني»، وبيفضل سامع والموبايل مقفول عادي والشاشة مطفية، من غير نت ومن غير ما يحرق أي مفتاح. سجل صوتك ٣ مرات تحت الأول، وبعدين اقفل الموبايل بالباور وناديه. بصراحة: هو متعلم صوتك انت في أوضتك، فصوت حد تاني أو تلفزيون عالي أو بعد عن الموبايل ممكن يخليه ميسمعش أو يصحى غلط، وظبط الحساسية تحت على حسب تجربتك.",
+                        checked = settings.wakeWordEnabled,
+                        accentColor = accentColor,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings {
+                                it.copy(
+                                    wakeWordEnabled = enabled,
+                                    serviceEnabledByUser = true
+                                )
+                            }
+                        }
+                    )
+
+                    if (settings.wakeWordEnabled) {
+                        Text(
+                            text = when {
+                                uiState.isEnrollingWakeWord -> uiState.wakeEnrollmentMessage
+                                uiState.wakeTemplateCount == 0 ->
+                                    "لسه متعلمش صوتك. دوس الزرار وقول «يا كائني» بصوتك الطبيعي، وكررها ٣ مرات."
+                                uiState.wakeTemplateCount < 3 ->
+                                    "اتعلم ${uiState.wakeTemplateCount} من ٣ عينات. كمل تسجيل عشان يسمعك بثقة."
+                                else ->
+                                    "اتعلم صوتك (${uiState.wakeTemplateCount} عينات) وبيسمع «يا كائني» على الجهاز."
+                            },
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                        if (uiState.wakeEnrollmentMessage.isNotBlank() &&
+                            !uiState.isEnrollingWakeWord
+                        ) {
+                            Text(
+                                text = uiState.wakeEnrollmentMessage,
+                                color = TextSecondary,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp
+                            )
+                        }
+                        Button(
+                            onClick = onEnrollWakeWord,
+                            enabled = !uiState.isEnrollingWakeWord,
+                            colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (uiState.isEnrollingWakeWord) {
+                                    "بيسمعك… قول «يا كائني»"
+                                } else {
+                                    "سجل صوتي: «يا كائني» (${uiState.wakeTemplateCount}/٣)"
+                                },
+                                color = Color.Black,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (uiState.wakeTemplateCount > 0) {
+                            OutlinedButton(
+                                onClick = onClearWakeTemplates,
+                                enabled = !uiState.isEnrollingWakeWord,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("امسح عينات صوتي وابدأ من جديد")
+                            }
+                        }
+                        SettingSlider(
+                            label = "حساسية سماع «يا كائني»",
+                            valueText = "${(settings.wakeSensitivity * 100).roundToInt()}%",
+                            value = settings.wakeSensitivity,
+                            range = 0f..1f,
+                            accentColor = accentColor,
+                            onValueChange = { v ->
+                                onUpdateSettings { it.copy(wakeSensitivity = v) }
+                            }
+                        )
+                        Text(
+                            text = "لو بيصحى لوحده من كلام حواليه قلل الحساسية، ولو بينادي ومبيسمعكش زودها أو سجل عينات زيادة من نفس المكان اللي هتناديه منه.",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
+                        )
+                    }
+
+                    SettingSwitchRow(
+                        title = "وضع المكتب — كائني هو شاشة القفل (اختياري)",
+                        subtitle = "خيار إضافي بس، مش لازم بعد كلمة التنبيه. الشاشة بتفضل صاحية على وش كائني النايم بسطوع واطي والموبايل مبيتقفلش فعلياً. لو دوست باور الوش هيرجع فوق القفل، ولو دوست باور تاني بسرعة هيتقفل بجد. الأحسن وهو على الشاحن.",
                         checked = settings.deskModeEnabled,
                         accentColor = accentColor,
                         onCheckedChange = { enabled ->
@@ -549,21 +634,11 @@ fun SettingsScreen(
                         onCheckedChange = onToggleService
                     )
 
-                    SettingSwitchRow(
-                        title = "كلمة تنبيه صوتية",
-                        subtitle = "بصراحة: والشاشة مطفية خالص، خدمة التعرف على الصوت بتاعة جوجل مش بتشتغل على أغلب الموبايلات، فمش هيصحى بصوتك والموبايل مقفول بالباور. اللي شغال فعلاً هو وضع المكتب فوق: الشاشة صاحية على الوش النايم فبيسمعك. المفتاح ده لوحده مفيد والشاشة منورة بس.",
-                        checked = settings.wakeWordEnabled,
-                        accentColor = accentColor,
-                        onCheckedChange = { enabled ->
-                            onUpdateSettings { it.copy(wakeWordEnabled = enabled) }
-                        }
-                    )
-
                     if (settings.wakeWordEnabled || settings.deskModeEnabled) {
                         OutlinedTextField(
                             value = settings.wakeWords,
                             onValueChange = { words -> onUpdateSettings { it.copy(wakeWords = words) } },
-                            label = { Text("كلمات التنبيه (مفصولة بفاصلة)") },
+                            label = { Text("كلمات بديلة والشاشة منورة (قبل تسجيل صوتك)") },
                             singleLine = true,
                             colors = kaeniTextFieldColors(accentColor),
                             modifier = Modifier.fillMaxWidth()
@@ -622,7 +697,7 @@ fun SettingsScreen(
                             "• ادخل «البطارية» أو «توفير البطارية» واختار «بدون قيود» (No restrictions).\n" +
                             "• على شاومي كمان: «الأذونات الأخرى» ← فعّل «الظهور على شاشة القفل» و«عرض النوافذ المنبثقة أثناء العمل في الخلفية» لو موجودين، دول اللي بيمنعوا الوش يطلع فوق القفل.\n" +
                             "• ومتشيلش كائني من الشاشات الأخيرة (Recents) وانت عايزه صاحي، ولو شيلته هيرجع لوحده طالما الخطوات اللي فوق معمولة.\n" +
-                            "بعدها فعّل «وضع المكتب» فوق وارجع لشاشة الوش وسيبه على المكتب: ناديه «يا كائني» أو دوس عليه. ولو دوست باور الوش هيرجع، دوس باور تاني بسرعة لو عايز تقفله بجد.",
+                            "بعدها فعّل «كلمة تنبيه صوتية» فوق وسجل صوتك ٣ مرات، واقفل الموبايل بالباور عادي وناديه «يا كائني»: الوش هيطلع فوق القفل ويسمع أمرك. وضع المكتب اختياري لو عايز الوش صاحي على طول.",
                         color = TextSecondary,
                         fontSize = 11.sp,
                         lineHeight = 16.sp

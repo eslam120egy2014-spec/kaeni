@@ -354,9 +354,9 @@ fun KaeniScreen(
                         }
                     }
 
-                    // Desk mode toggle: Kaeni IS the lock screen. Screen
-                    // stays on (dim) so voice wake actually works; Power
-                    // press brings the face back, twice = really lock.
+                    // Desk mode is optional now: the on-device wake
+                    // engine hears «يا كائني» with the phone locked.
+                    // This pill only keeps the face on as lock screen.
                     HintPill(
                         icon = {
                             Icon(
@@ -370,10 +370,15 @@ fun KaeniScreen(
                                 modifier = Modifier.size(15.dp)
                             )
                         },
-                        text = if (settings.deskModeEnabled) {
-                            "وضع المكتب شغال — أنا شاشة القفل، ناديني أو دوس عليّ"
-                        } else {
-                            "فعّل وضع المكتب عشان أبقى شاشة القفل وأسمعك"
+                        text = when {
+                            settings.deskModeEnabled ->
+                                "وضع المكتب شغال — أنا شاشة القفل، ناديني أو دوس عليّ"
+                            settings.wakeWordEnabled && uiState.wakeTemplateCount > 0 ->
+                                "سامعك على الجهاز — اقفل الموبايل وناديني «يا كائني»"
+                            settings.wakeWordEnabled ->
+                                "سجل صوتك من الإعدادات عشان أصحى بـ«يا كائني»"
+                            else ->
+                                "فعّل كلمة التنبيه من الإعدادات وناديني «يا كائني»"
                         },
                         tint = if (settings.deskModeEnabled) {
                             accentColor

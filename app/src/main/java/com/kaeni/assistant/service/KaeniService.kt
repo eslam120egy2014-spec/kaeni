@@ -44,6 +44,7 @@ import com.kaeni.assistant.model.AiProvider
 import com.kaeni.assistant.model.ChatMessage
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.RobotState
+import com.kaeni.assistant.wake.WakeWordEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,15 +59,15 @@ import java.util.UUID
 
 /**
  * Foreground Service keeping Kaeni alive even while the phone is locked:
- * - Android SpeechRecognizer (ar-EG) for command listening & optional wake word
- *   (on-device/Google speech service — never burns any API key)
+ * - On-device wake-word engine (wake/WakeWordEngine) listening for
+ *   «يا كائني» with the screen off — no network, no key, no model download
+ * - Android SpeechRecognizer (ar-EG) for command listening after waking,
+ *   and as a screen-on fallback wake path before enrollment
  * - Zero-cost by default: local replies first, device TextToSpeech for voice,
  *   free-tier brains rotating on limit. Gemini TTS is opt-in from Settings.
  * - Partial WakeLock while wake word is enabled + gentle screen wake over lock screen on call
- * - Desk mode: the face IS the lock screen (screen stays on, dim). The
- *   wake word cannot work with the screen off (SpeechRecognizer dies),
- *   so desk mode keeps the screen on and relaunches the face over the
- *   lock if Power is pressed.
+ * - Desk mode is only an optional extra now (face stays on, dim); the
+ *   phone can lock normally and the wake engine still hears the call.
  */
 class KaeniService : Service(), TextToSpeech.OnInitListener {
 
@@ -77,6 +78,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private lateinit var powerManager: PowerManager
 
     private var speechRecognizer: SpeechRecognizer? = null
+    private var wakeEngine: WakeWordEngine? = null
     private var tts: TextToSpeech? = null
     private var mediaPlayer: MediaPlayer? = null
     private var isTtsReady = false
@@ -130,15 +132,16 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                     if (s.deskModeEnabled && s.serviceEnabledByUser) {
                         scheduleDeskRelaunch()
                     } else {
-                        // Screen off, no desk mode: the recognizer cannot
-                        // hear anyway — stop the loop instead of churning
-                        // errors and battery. It restarts on SCREEN_ON.
+                        // Screen off, no desk mode: Google's recognizer
+                        // cannot hear, so stop THAT loop — but the
+                        // on-device wake engine keeps listening for
+                        // «يا كائني» exactly as designed.
                         if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
                             stopRecognitionInternal()
-                            KaeniStateHolder.update { it.copy(isWakeListening = false) }
                         }
                         wakeRetryRunnable?.let { mainHandler.removeCallbacks(it) }
                         wakeRetryRunnable = null
+                        maybeScheduleWakeWord()
                     }
                     syncWakeWordCpuLock()
                 }
@@ -249,6 +252,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             )
         }
         syncWakeWordCpuLock()
+        KaeniStateHolder.update {
+            it.copy(wakeTemplateCount = wakeEngine().templateCount)
+        }
         maybeScheduleWakeWord()
         try {
             registerReceiver(screenStateReceiver, IntentFilter().apply {
@@ -278,6 +284,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 syncWakeWordCpuLock()
                 maybeScheduleWakeWord()
             }
+            ACTION_ENROLL_WAKE_WORD -> enrollWakeWordSample()
+            ACTION_CLEAR_WAKE_TEMPLATES -> clearWakeTemplates()
         }
         return START_STICKY
     }
@@ -330,6 +338,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         cancelScheduledRunnables()
         activeAiJob?.cancel()
         activeTtsJob?.cancel()
+        wakeEngine?.stop()
         destroySpeechRecognizer()
         stopMediaPlayer()
         tts?.stop()
@@ -385,10 +394,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             RobotState.SLEEPING -> {
                 val s = settingsRepo.settings.value
                 when {
+                    s.wakeWordEnabled && wakeEngine().templateCount > 0 ->
+                        "بيسمع «يا كائني» على الجهاز — ناديه والموبايل مقفول"
                     s.deskModeEnabled ->
                         "وضع المكتب شغال — الوش هو شاشة القفل، ناديه أو دوس عليه"
                     s.wakeWordEnabled ->
-                        "شغال في الخلفية — ناديه يصحى أو دوس هنا"
+                        "سجل صوتك من الإعدادات عشان يصحى بـ«يا كائني»"
                     else -> getString(R.string.notif_sleeping)
                 }
             }
@@ -460,6 +471,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                     "صوت الجهاز"
                 }
                 KaeniStateHolder.update { it.copy(activeVoiceEngineLabel = engineLabel) }
+                wakeEngine().setSensitivity(s.wakeSensitivity)
                 val wakeEnabledNow = s.wakeWordEnabled || s.deskModeEnabled
                 if (wakeEnabledNow != lastWakeEnabled) {
                     lastWakeEnabled = wakeEnabledNow
@@ -771,6 +783,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private fun speakTestPhrase() {
         mainHandler.post {
             acquireInteractionWakeLock()
+            wakeEngine?.stop()
             cancelScheduledRunnables()
             activeAiJob?.cancel()
             activeTtsJob?.cancel()
@@ -798,6 +811,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             }
 
             cancelScheduledRunnables()
+            wakeEngine?.stop()
             activeAiJob?.cancel()
             activeTtsJob?.cancel()
             stopMediaPlayer()
@@ -1022,26 +1036,127 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
     // ---- Wake word matching ----
 
+    /** Lazily create the on-device wake engine, wired to wake the face. */
+    private fun wakeEngine(): WakeWordEngine {
+        return wakeEngine ?: WakeWordEngine(
+            context = this,
+            onDetected = {
+                mainHandler.post {
+                    if (!isDestroyed) wakeAndListen()
+                }
+            },
+            onStatus = { status ->
+                mainHandler.post {
+                    KaeniStateHolder.update {
+                        it.copy(
+                            wakeEngineStatus = status,
+                            wakeTemplateCount = wakeEngine?.templateCount ?: it.wakeTemplateCount
+                        )
+                    }
+                }
+            }
+        ).also { engine ->
+            engine.setSensitivity(settingsRepo.settings.value.wakeSensitivity)
+            wakeEngine = engine
+        }
+    }
+
+    private fun enrollWakeWordSample() {
+        if (!hasMicPermission()) {
+            KaeniStateHolder.update {
+                it.copy(wakeEnrollmentMessage = "اسمح بصلاحية الميكروفون الأول")
+            }
+            return
+        }
+        if (KaeniStateHolder.uiState.value.isEnrollingWakeWord) return
+        cancelScheduledRunnables()
+        activeAiJob?.cancel()
+        activeTtsJob?.cancel()
+        stopMediaPlayer()
+        tts?.stop()
+        stopRecognitionInternal()
+        setState(RobotState.SLEEPING, "نايم")
+        KaeniStateHolder.update {
+            it.copy(
+                isEnrollingWakeWord = true,
+                wakeEnrollmentMessage = "قول «يا كائني» دلوقتي بصوتك الطبيعي…",
+                isWakeListening = false
+            )
+        }
+        serviceScope.launch(Dispatchers.IO) {
+            val message = wakeEngine().enrollOne()
+            mainHandler.post {
+                if (isDestroyed) return@post
+                KaeniStateHolder.update {
+                    it.copy(
+                        isEnrollingWakeWord = false,
+                        wakeEnrollmentMessage = message,
+                        wakeTemplateCount = wakeEngine().templateCount
+                    )
+                }
+                updateNotification(KaeniStateHolder.uiState.value.robotState)
+                maybeScheduleWakeWord()
+            }
+        }
+    }
+
+    private fun clearWakeTemplates() {
+        val message = wakeEngine().clearTemplates()
+        KaeniStateHolder.update {
+            it.copy(
+                wakeEnrollmentMessage = message,
+                wakeTemplateCount = 0,
+                isWakeListening = false
+            )
+        }
+        updateNotification(KaeniStateHolder.uiState.value.robotState)
+        maybeScheduleWakeWord()
+    }
+
     private fun maybeScheduleWakeWord() {
         wakeRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         wakeRetryRunnable = null
         if (isDestroyed) return
+        val settings = settingsRepo.settings.value
         val enabled = isWakeListeningEnabled()
-        // Honest gate: with the screen off and no desk mode, the Google
-        // recognition service does not hear on most phones. Do not churn
-        // a dead loop; SCREEN_ON restarts it.
-        val screenOffDeadEnd = !powerManager.isInteractive &&
-            !settingsRepo.settings.value.deskModeEnabled
-        if (!enabled || screenOffDeadEnd || !hasMicPermission() ||
-            !SpeechRecognizer.isRecognitionAvailable(this)
+        val sleeping = KaeniStateHolder.uiState.value.robotState == RobotState.SLEEPING
+        if (!enabled || !sleeping || !hasMicPermission() ||
+            KaeniStateHolder.uiState.value.isEnrollingWakeWord
         ) {
+            wakeEngine?.stop()
             KaeniStateHolder.update { it.copy(isWakeListening = false) }
             if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
                 stopRecognitionInternal()
             }
             return
         }
-        if (KaeniStateHolder.uiState.value.robotState != RobotState.SLEEPING) return
+        // Primary path: enrolled on-device engine. It hears «يا كائني»
+        // with the screen off and the phone locked normally, which
+        // Google's SpeechRecognizer cannot do.
+        if (wakeEngine().templateCount > 0) {
+            if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
+                stopRecognitionInternal()
+            }
+            wakeEngine().start()
+            KaeniStateHolder.update { it.copy(isWakeListening = true) }
+            return
+        }
+        // Fallback before enrollment: Google recognizer loop, which
+        // only works with the screen on (or desk mode keeping it on).
+        wakeEngine?.stop()
+        val screenOffDeadEnd = !powerManager.isInteractive && !settings.deskModeEnabled
+        if (screenOffDeadEnd || !SpeechRecognizer.isRecognitionAvailable(this)) {
+            KaeniStateHolder.update {
+                it.copy(
+                    isWakeListening = false,
+                    wakeEngineStatus = "سجل «يا كائني» ٣ مرات من الإعدادات عشان يصحى والموبايل مقفول"
+                )
+            }
+            if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
+                stopRecognitionInternal()
+            }
+            return
+        }
         scheduleWakeWordRetry(850L)
     }
 
@@ -1050,6 +1165,10 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         val r = Runnable {
             if (isDestroyed) return@Runnable
             if (!isWakeListeningEnabled()) return@Runnable
+            if (wakeEngine().templateCount > 0) {
+                maybeScheduleWakeWord()
+                return@Runnable
+            }
             if (!powerManager.isInteractive &&
                 !settingsRepo.settings.value.deskModeEnabled
             ) return@Runnable
@@ -1126,6 +1245,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     // ---- AI processing ----
 
     private fun processUserUtterance(userText: String) {
+        wakeEngine?.stop()
         val now = System.currentTimeMillis()
         if (now - lastInteractionTimeMs > CONVERSATION_RESET_MS) {
             conversationHistory.clear()
@@ -1223,6 +1343,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_TEST_TTS = "com.kaeni.assistant.action.TEST_TTS"
         const val ACTION_CLEAR_HISTORY = "com.kaeni.assistant.action.CLEAR_HISTORY"
         const val ACTION_SYNC_SETTINGS = "com.kaeni.assistant.action.SYNC_SETTINGS"
+        const val ACTION_ENROLL_WAKE_WORD = "com.kaeni.assistant.action.ENROLL_WAKE_WORD"
+        const val ACTION_CLEAR_WAKE_TEMPLATES = "com.kaeni.assistant.action.CLEAR_WAKE_TEMPLATES"
 
         private const val NOTIFICATION_ID = 1001
         // Desk mode: brief pause so the Power press finishes, then the
