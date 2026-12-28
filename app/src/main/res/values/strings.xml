@@ -2,6 +2,8 @@
     <string name="app_name">كائني</string>
     <string name="notification_channel_name">مساعد كائني</string>
     <string name="notification_channel_desc">إشعار تشغيل كائني في الخلفية للسمع والرد الصوتي</string>
+    <string name="notification_wake_channel_name">إيقاظ وش كائني</string>
+    <string name="notification_wake_channel_desc">يرجّع وش كائني فوق شاشة القفل في وضع المكتب</string>
     <string name="notif_sleeping">نايم وهادئ — دوس أو ناديه يصحى</string>
     <string name="notif_listening">بيسمعك دلوقتي…</string>
     <string name="notif_thinking">بيفكر في رد…</string>

@@ -12,6 +12,12 @@
          (with the battery exemption) exempts the foreground service from
          Android 12+ background-start restrictions on MIUI/HyperOS. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Desk mode: bring the face back over the lock screen after a
+         Power press. On Android 14+ this is NOT granted by default
+         (only calling/alarm apps get it automatically) — the user must
+         allow it from Settings, see the button in «التشغيل والموبايل
+         مقفول». The overlay permission above is the fallback path
+         (background-activity-launch exemption). -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 

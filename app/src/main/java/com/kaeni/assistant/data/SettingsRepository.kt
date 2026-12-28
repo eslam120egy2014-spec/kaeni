@@ -71,6 +71,7 @@ class SettingsRepository private constructor(context: Context) {
                 .orEmpty()
                 .ifBlank { KaeniSettings.DEFAULT_TTS_STYLE },
             serviceEnabledByUser = prefs.getBoolean(KEY_SERVICE_ENABLED_BY_USER, true),
+            deskModeEnabled = prefs.getBoolean(KEY_DESK_MODE_ENABLED, false),
             wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false),
             wakeWords = prefs.getString(KEY_WAKE_WORDS, "كائني,يا كائني,اصحى").orEmpty()
                 .ifBlank { "كائني,يا كائني,اصحى" },
@@ -105,6 +106,7 @@ class SettingsRepository private constructor(context: Context) {
             .putString(KEY_GEMINI_TTS_VOICE, next.geminiTtsVoice.trim())
             .putString(KEY_GEMINI_TTS_STYLE, next.geminiTtsStyle.trim())
             .putBoolean(KEY_SERVICE_ENABLED_BY_USER, next.serviceEnabledByUser)
+            .putBoolean(KEY_DESK_MODE_ENABLED, next.deskModeEnabled)
             .putBoolean(KEY_WAKE_WORD_ENABLED, next.wakeWordEnabled)
             .putString(KEY_WAKE_WORDS, next.wakeWords.trim())
             .putBoolean(KEY_WAKE_SCREEN_ON_CALL, next.wakeScreenOnCall)
@@ -137,6 +139,7 @@ class SettingsRepository private constructor(context: Context) {
         private const val KEY_GEMINI_TTS_VOICE = "gemini_tts_voice"
         private const val KEY_GEMINI_TTS_STYLE = "gemini_tts_style"
         private const val KEY_SERVICE_ENABLED_BY_USER = "service_enabled_by_user"
+        private const val KEY_DESK_MODE_ENABLED = "desk_mode_enabled"
         private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
         private const val KEY_WAKE_WORDS = "wake_words"
         private const val KEY_WAKE_SCREEN_ON_CALL = "wake_screen_on_call"

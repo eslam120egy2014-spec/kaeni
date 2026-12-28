@@ -63,6 +63,10 @@ import java.util.UUID
  * - Zero-cost by default: local replies first, device TextToSpeech for voice,
  *   free-tier brains rotating on limit. Gemini TTS is opt-in from Settings.
  * - Partial WakeLock while wake word is enabled + gentle screen wake over lock screen on call
+ * - Desk mode: the face IS the lock screen (screen stays on, dim). The
+ *   wake word cannot work with the screen off (SpeechRecognizer dies),
+ *   so desk mode keeps the screen on and relaunches the face over the
+ *   lock if Power is pressed.
  */
 class KaeniService : Service(), TextToSpeech.OnInitListener {
 
@@ -95,17 +99,49 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private val conversationHistory = ArrayDeque<ChatMessage>()
     private var lastInteractionTimeMs = 0L
 
+    // Desk-mode relaunch bookkeeping: when we last brought the face back
+    // over the lock, and until when to stay out of the way if the user
+    // presses Power again right away (that means "really lock it").
+    private var lastDeskRelaunchMs = 0L
+    private var deskRelaunchSuppressedUntilMs = 0L
+    private var deskRelaunchRunnable: Runnable? = null
+
     /**
-     * Pressing the power button (or MIUI locking the phone) can silently
-     * kill the SpeechRecognizer session without an error callback, which
-     * would stall the wake-word loop until the app is opened again.
-     * Restart the loop whenever the screen turns off or back on.
+     * Why the face never appeared over the lock before: showWhenLocked /
+     * turnScreenOn only apply when the activity is already in front or
+     * being launched — pressing Power just turns the screen off and
+     * nothing relaunched Kaeni. And the wake word could not save it:
+     * SpeechRecognizer (Google recognition service) does not run with
+     * the screen off on most phones, it errors or dies silently.
+     *
+     * Desk mode fixes both by never letting the phone really lock:
+     * the face stays in front (screen on, dim). If Power is pressed
+     * anyway, SCREEN_OFF brings the face straight back over the lock
+     * via full-screen intent + direct launch (overlay exemption).
+     * Pressing Power again within a few seconds means the user really
+     * wants it locked, so we back off for a while.
      */
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (isDestroyed) return
             when (intent?.action) {
-                Intent.ACTION_SCREEN_OFF,
+                Intent.ACTION_SCREEN_OFF -> {
+                    val s = settingsRepo.settings.value
+                    if (s.deskModeEnabled && s.serviceEnabledByUser) {
+                        scheduleDeskRelaunch()
+                    } else {
+                        // Screen off, no desk mode: the recognizer cannot
+                        // hear anyway — stop the loop instead of churning
+                        // errors and battery. It restarts on SCREEN_ON.
+                        if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
+                            stopRecognitionInternal()
+                            KaeniStateHolder.update { it.copy(isWakeListening = false) }
+                        }
+                        wakeRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                        wakeRetryRunnable = null
+                    }
+                    syncWakeWordCpuLock()
+                }
                 Intent.ACTION_SCREEN_ON,
                 Intent.ACTION_USER_PRESENT -> {
                     syncWakeWordCpuLock()
@@ -118,6 +154,77 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                     }
                 }
             }
+        }
+    }
+
+    private fun scheduleDeskRelaunch() {
+        val now = System.currentTimeMillis()
+        if (now < deskRelaunchSuppressedUntilMs) return
+        if (now - lastDeskRelaunchMs < DESK_RELAUNCH_ESCAPE_WINDOW_MS) {
+            // Second Power press right after we came back: the user
+            // really wants the phone locked. Respect it for a while;
+            // desk mode resumes next time the screen turns on / the
+            // suppression expires.
+            deskRelaunchSuppressedUntilMs = now + DESK_RELAUNCH_SUPPRESS_MS
+            deskRelaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+            deskRelaunchRunnable = null
+            return
+        }
+        deskRelaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            deskRelaunchRunnable = null
+            if (isDestroyed) return@Runnable
+            val s = settingsRepo.settings.value
+            if (!s.deskModeEnabled || !s.serviceEnabledByUser) return@Runnable
+            if (powerManager.isInteractive) return@Runnable
+            lastDeskRelaunchMs = System.currentTimeMillis()
+            relaunchFaceOverLock()
+        }
+        deskRelaunchRunnable = r
+        mainHandler.postDelayed(r, DESK_RELAUNCH_DELAY_MS)
+    }
+
+    /** Bring the face back over the lock screen and turn the screen on. */
+    private fun relaunchFaceOverLock() {
+        try {
+            if (screenWakeLock == null) {
+                @Suppress("DEPRECATION")
+                screenWakeLock = powerManager.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE,
+                    "kaeni:screen_wake"
+                ).apply { setReferenceCounted(false) }
+            }
+            screenWakeLock?.acquire(15_000L)
+        } catch (_: Exception) {
+        }
+        // Direct launch: allowed from the background because the overlay
+        // permission (SYSTEM_ALERT_WINDOW) exempts us from Android 10+
+        // background-activity-launch restrictions.
+        try {
+            val launch = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            startActivity(launch)
+        } catch (_: Exception) {
+        }
+        // Belt and braces: full-screen-intent notification on the HIGH
+        // channel (needs the Android 14+ user grant; harmless if denied).
+        updateNotification(
+            KaeniStateHolder.uiState.value.robotState,
+            fullScreenWake = true
+        )
+        // Screen is coming back on: restart the wake-word loop so a
+        // call or a tap wakes him. SCREEN_ON will also fire, but do
+        // not depend on it alone (MIUI sometimes swallows it).
+        if (KaeniStateHolder.uiState.value.robotState == RobotState.SLEEPING) {
+            if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
+                stopRecognitionInternal()
+            }
+            maybeScheduleWakeWord()
         }
     }
 
@@ -276,10 +383,13 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
         val contentText = when (state) {
             RobotState.SLEEPING -> {
-                if (settingsRepo.settings.value.wakeWordEnabled) {
-                    "شغال في الخلفية — ناديه يصحى أو دوس هنا"
-                } else {
-                    getString(R.string.notif_sleeping)
+                val s = settingsRepo.settings.value
+                when {
+                    s.deskModeEnabled ->
+                        "وضع المكتب شغال — الوش هو شاشة القفل، ناديه أو دوس عليه"
+                    s.wakeWordEnabled ->
+                        "شغال في الخلفية — ناديه يصحى أو دوس هنا"
+                    else -> getString(R.string.notif_sleeping)
                 }
             }
             RobotState.LISTENING -> getString(R.string.notif_listening)
@@ -288,7 +398,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             RobotState.ERROR -> KaeniStateHolder.uiState.value.errorMessage.ifBlank { "حصل خطأ بسيط" }
         }
 
-        val builder = NotificationCompat.Builder(this, KaeniApp.CHANNEL_ID)
+        // Full-screen intent only fires from a HIGH-importance channel;
+        // the regular LOW channel would silently swallow the wake-up.
+        val builder = NotificationCompat.Builder(
+            this,
+            if (fullScreenWake) KaeniApp.WAKE_CHANNEL_ID else KaeniApp.CHANNEL_ID
+        )
             .setSmallIcon(R.drawable.ic_stat_kaeni)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(contentText)
@@ -336,7 +451,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
     private fun observeSettings() {
         serviceScope.launch {
-            var lastWakeEnabled = settingsRepo.settings.value.wakeWordEnabled
+            var lastWakeEnabled = isWakeListeningEnabled()
             settingsRepo.settings.collectLatest { s ->
                 applyTtsSettings(s)
                 val engineLabel = if (s.useGeminiTts && s.provider == AiProvider.GEMINI) {
@@ -345,8 +460,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                     "صوت الجهاز"
                 }
                 KaeniStateHolder.update { it.copy(activeVoiceEngineLabel = engineLabel) }
-                if (s.wakeWordEnabled != lastWakeEnabled) {
-                    lastWakeEnabled = s.wakeWordEnabled
+                val wakeEnabledNow = s.wakeWordEnabled || s.deskModeEnabled
+                if (wakeEnabledNow != lastWakeEnabled) {
+                    lastWakeEnabled = wakeEnabledNow
                     syncWakeWordCpuLock()
                     if (KaeniStateHolder.uiState.value.robotState == RobotState.SLEEPING) {
                         maybeScheduleWakeWord()
@@ -385,9 +501,19 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    /**
+     * Wake-word listening is on when the user enabled it OR desk mode is
+     * on (in desk mode the screen stays on, which is the only state in
+     * which SpeechRecognizer reliably hears the call).
+     */
+    private fun isWakeListeningEnabled(): Boolean {
+        val s = settingsRepo.settings.value
+        return s.wakeWordEnabled || s.deskModeEnabled
+    }
+
     private fun syncWakeWordCpuLock() {
         try {
-            if (settingsRepo.settings.value.wakeWordEnabled && hasMicPermission()) {
+            if (isWakeListeningEnabled() && hasMicPermission()) {
                 // Keep CPU awake in low-power partial lock so wake word keeps firing while locked
                 wakeWordCpuLock?.let { if (!it.isHeld) it.acquire() }
             } else {
@@ -743,6 +869,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         pendingSleepRunnable = null
         wakeRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         wakeRetryRunnable = null
+        deskRelaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+        deskRelaunchRunnable = null
     }
 
     // ---- SpeechRecognizer ----
@@ -898,8 +1026,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         wakeRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         wakeRetryRunnable = null
         if (isDestroyed) return
-        val enabled = settingsRepo.settings.value.wakeWordEnabled
-        if (!enabled || !hasMicPermission() || !SpeechRecognizer.isRecognitionAvailable(this)) {
+        val enabled = isWakeListeningEnabled()
+        // Honest gate: with the screen off and no desk mode, the Google
+        // recognition service does not hear on most phones. Do not churn
+        // a dead loop; SCREEN_ON restarts it.
+        val screenOffDeadEnd = !powerManager.isInteractive &&
+            !settingsRepo.settings.value.deskModeEnabled
+        if (!enabled || screenOffDeadEnd || !hasMicPermission() ||
+            !SpeechRecognizer.isRecognitionAvailable(this)
+        ) {
             KaeniStateHolder.update { it.copy(isWakeListening = false) }
             if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
                 stopRecognitionInternal()
@@ -914,7 +1049,10 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         wakeRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
             if (isDestroyed) return@Runnable
-            if (!settingsRepo.settings.value.wakeWordEnabled) return@Runnable
+            if (!isWakeListeningEnabled()) return@Runnable
+            if (!powerManager.isInteractive &&
+                !settingsRepo.settings.value.deskModeEnabled
+            ) return@Runnable
             if (KaeniStateHolder.uiState.value.robotState != RobotState.SLEEPING) return@Runnable
             startRecognizer(RecognitionMode.WAKE_WORD)
         }
@@ -1087,6 +1225,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_SYNC_SETTINGS = "com.kaeni.assistant.action.SYNC_SETTINGS"
 
         private const val NOTIFICATION_ID = 1001
+        // Desk mode: brief pause so the Power press finishes, then the
+        // face comes back. A second press inside the escape window
+        // suppresses relaunching for a while (user really wants lock).
+        private const val DESK_RELAUNCH_DELAY_MS = 600L
+        private const val DESK_RELAUNCH_ESCAPE_WINDOW_MS = 4_000L
+        private const val DESK_RELAUNCH_SUPPRESS_MS = 5 * 60_000L
         private const val MAX_HISTORY_MESSAGES = 6
         private const val CONVERSATION_RESET_MS = 3 * 60 * 1000L
 

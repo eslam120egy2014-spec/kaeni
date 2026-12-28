@@ -24,13 +24,31 @@ class KaeniApp : Application() {
                 enableLights(false)
                 enableVibration(false)
             }
+            // Full-screen-intent notifications only fire from a HIGH
+            // importance channel; the LOW channel above silently swallows
+            // them, which is why the face never came back over the lock.
+            // Silent (no sound/vibration) — it exists only to relaunch
+            // the face in desk mode after a Power press.
+            val wakeChannel = NotificationChannel(
+                WAKE_CHANNEL_ID,
+                getString(R.string.notification_wake_channel_name),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = getString(R.string.notification_wake_channel_desc)
+                setShowBadge(false)
+                enableLights(false)
+                enableVibration(false)
+                setSound(null, null)
+            }
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(channel)
+            manager.createNotificationChannel(wakeChannel)
         }
     }
 
     companion object {
         const val CHANNEL_ID = "kaeni_assistant_channel"
+        const val WAKE_CHANNEL_ID = "kaeni_wake_channel"
     }
 }
 

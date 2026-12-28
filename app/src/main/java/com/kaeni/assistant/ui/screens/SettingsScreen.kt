@@ -100,6 +100,7 @@ fun SettingsScreen(
     accentColor: Color,
     isBatteryUnrestricted: Boolean,
     canDrawOverlays: Boolean,
+    canUseFullScreenIntent: Boolean,
     onUpdateSettings: ((KaeniSettings) -> KaeniSettings) -> Unit,
     onBack: () -> Unit,
     onTestVoice: () -> Unit,
@@ -107,7 +108,8 @@ fun SettingsScreen(
     onToggleService: (Boolean) -> Unit,
     onRequestBatteryExemption: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
-    onOpenAppSettings: () -> Unit
+    onOpenAppSettings: () -> Unit,
+    onRequestFullScreenIntent: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
@@ -525,6 +527,21 @@ fun SettingsScreen(
                 // 2. Wake & Service options
                 SettingsCard(title = "التشغيل والموبايل مقفول") {
                     SettingSwitchRow(
+                        title = "وضع المكتب — كائني هو شاشة القفل",
+                        subtitle = "ده الحل الأساسي. الشاشة بتفضل صاحية على وش كائني النايم بسطوع واطي، فالموبايل مبيتقفلش فعلياً وبيسمعك لما تناديه أو تدوس عليه. لو دوست باور الوش هيرجع فوق القفل على طول، ولو دوست باور تاني بسرعة هيتقفل بجد. اقفله من هنا أو من الزرار اللي تحت الوش لو عايز تقفل الموبايل عادي. الأحسن وهو على الشاحن.",
+                        checked = settings.deskModeEnabled,
+                        accentColor = accentColor,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings {
+                                it.copy(
+                                    deskModeEnabled = enabled,
+                                    serviceEnabledByUser = true
+                                )
+                            }
+                        }
+                    )
+
+                    SettingSwitchRow(
                         title = "خدمة الخلفية (Foreground Service)",
                         subtitle = if (uiState.isServiceRunning) "شغالة دلوقتي عشان كائني يفضل جاهز" else "متوقفة",
                         checked = uiState.isServiceRunning,
@@ -533,8 +550,8 @@ fun SettingsScreen(
                     )
 
                     SettingSwitchRow(
-                        title = "كلمة تنبيه صوتية (للشغل والموبايل مقفول)",
-                        subtitle = "بتخلي كائني يسمعك حتى لو قفلت الشاشة بزرار الباور (تستهلك بطارية أكتر).",
+                        title = "كلمة تنبيه صوتية",
+                        subtitle = "بصراحة: والشاشة مطفية خالص، خدمة التعرف على الصوت بتاعة جوجل مش بتشتغل على أغلب الموبايلات، فمش هيصحى بصوتك والموبايل مقفول بالباور. اللي شغال فعلاً هو وضع المكتب فوق: الشاشة صاحية على الوش النايم فبيسمعك. المفتاح ده لوحده مفيد والشاشة منورة بس.",
                         checked = settings.wakeWordEnabled,
                         accentColor = accentColor,
                         onCheckedChange = { enabled ->
@@ -542,7 +559,7 @@ fun SettingsScreen(
                         }
                     )
 
-                    if (settings.wakeWordEnabled) {
+                    if (settings.wakeWordEnabled || settings.deskModeEnabled) {
                         OutlinedTextField(
                             value = settings.wakeWords,
                             onValueChange = { words -> onUpdateSettings { it.copy(wakeWords = words) } },
@@ -591,12 +608,21 @@ fun SettingsScreen(
                         onClick = onOpenAppSettings
                     )
 
+                    PermissionButton(
+                        granted = canUseFullScreenIntent,
+                        grantedText = "٤- إشعارات بملء الشاشة مفعّلة ✓",
+                        requestText = "٤- السماح بإشعارات بملء الشاشة (عشان الوش يرجع فوق القفل)",
+                        accentColor = accentColor,
+                        onClick = onRequestFullScreenIntent
+                    )
+
                     Text(
                         text = "في صفحة إعدادات التطبيق اللي هتفتح من الزرار التالت:\n" +
                             "• فعّل «البدء التلقائي» (Autostart) لو موجود.\n" +
                             "• ادخل «البطارية» أو «توفير البطارية» واختار «بدون قيود» (No restrictions).\n" +
+                            "• على شاومي كمان: «الأذونات الأخرى» ← فعّل «الظهور على شاشة القفل» و«عرض النوافذ المنبثقة أثناء العمل في الخلفية» لو موجودين، دول اللي بيمنعوا الوش يطلع فوق القفل.\n" +
                             "• ومتشيلش كائني من الشاشات الأخيرة (Recents) وانت عايزه صاحي، ولو شيلته هيرجع لوحده طالما الخطوات اللي فوق معمولة.\n" +
-                            "بعدها فعّل كلمة التنبيه فوق، واقفل الموبايل بزرار الباور وناديه: «يا كائني». أو سيب الموبايل على شاشة كائني السوداء ودوس عليه في أي وقت.",
+                            "بعدها فعّل «وضع المكتب» فوق وارجع لشاشة الوش وسيبه على المكتب: ناديه «يا كائني» أو دوس عليه. ولو دوست باور الوش هيرجع، دوس باور تاني بسرعة لو عايز تقفله بجد.",
                         color = TextSecondary,
                         fontSize = 11.sp,
                         lineHeight = 16.sp

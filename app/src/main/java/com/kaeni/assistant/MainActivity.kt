@@ -2,6 +2,7 @@ package com.kaeni.assistant
 
 import android.Manifest
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -41,12 +42,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var settingsRepo: SettingsRepository
     private var batteryExemptState = mutableStateOf(false)
     private var overlayAllowedState = mutableStateOf(false)
+    private var fullScreenIntentAllowedState = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsRepo = SettingsRepository.getInstance(this)
         batteryExemptState.value = isIgnoringBatteryOptimizations()
         overlayAllowedState.value = Settings.canDrawOverlays(this)
+        fullScreenIntentAllowedState.value = canUseFullScreenIntent()
 
         configureAodWindow()
 
@@ -56,6 +59,7 @@ class MainActivity : ComponentActivity() {
             val accentColor = remember(settings.accentHex) { parseHexColor(settings.accentHex) }
             val isBatteryUnrestricted by batteryExemptState
             val canDrawOverlays by overlayAllowedState
+            val canUseFullScreenIntent by fullScreenIntentAllowedState
 
             var showSettings by rememberSaveable { mutableStateOf(false) }
             var hasMicPermission by remember { mutableStateOf(checkMicPermission()) }
@@ -122,6 +126,7 @@ class MainActivity : ComponentActivity() {
                             accentColor = accentColor,
                             isBatteryUnrestricted = isBatteryUnrestricted,
                             canDrawOverlays = canDrawOverlays,
+                            canUseFullScreenIntent = canUseFullScreenIntent,
                             onUpdateSettings = { transform ->
                                 settingsRepo.update(transform)
                                 if (uiState.isServiceRunning) {
@@ -176,6 +181,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onOpenAppSettings = {
                                 openAppSettings()
+                            },
+                            onRequestFullScreenIntent = {
+                                requestFullScreenIntentPermission()
                             }
                         )
                     } else {
@@ -195,6 +203,25 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onOpenSettings = { showSettings = true },
+                            onToggleDeskMode = {
+                                val next = !settings.deskModeEnabled
+                                settingsRepo.update {
+                                    it.copy(
+                                        deskModeEnabled = next,
+                                        serviceEnabledByUser = true
+                                    )
+                                }
+                                if (hasMicPermission) {
+                                    KaeniService.sendAction(
+                                        this@MainActivity,
+                                        KaeniService.ACTION_SYNC_SETTINGS
+                                    )
+                                } else {
+                                    permissionLauncher.launch(
+                                        arrayOf(Manifest.permission.RECORD_AUDIO)
+                                    )
+                                }
+                            },
                             onRequestMicPermission = {
                                 permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                             }
@@ -205,11 +232,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // Relaunched over the lock by desk mode / full-screen intent.
+        configureAodWindow()
+        dismissKeyguardIfNotSecure()
+    }
+
     override fun onResume() {
         super.onResume()
         val micGranted = checkMicPermission()
         batteryExemptState.value = isIgnoringBatteryOptimizations()
         overlayAllowedState.value = Settings.canDrawOverlays(this)
+        fullScreenIntentAllowedState.value = canUseFullScreenIntent()
         KaeniStateHolder.update { it.copy(hasMicPermission = micGranted) }
         dismissKeyguardIfNotSecure()
         // MIUI/HyperOS may have killed the foreground service while the
@@ -263,6 +299,34 @@ class MainActivity : ComponentActivity() {
             }
             startActivity(intent)
         } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Android 14+ only auto-grants USE_FULL_SCREEN_INTENT to calling and
+     * alarm apps; everyone else must be allowed by the user in Settings.
+     * Without it, desk mode relies on the overlay-permission launch path.
+     */
+    private fun canUseFullScreenIntent(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
+        return try {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.canUseFullScreenIntent()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun requestFullScreenIntentPermission() {
+        if (canUseFullScreenIntent()) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        try {
+            val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            openAppSettings()
         }
     }
 

@@ -78,6 +78,7 @@ fun KaeniScreen(
     hasMicPermission: Boolean,
     onFaceTap: () -> Unit,
     onOpenSettings: () -> Unit,
+    onToggleDeskMode: () -> Unit,
     onRequestMicPermission: () -> Unit
 ) {
     val isSleeping = uiState.robotState == RobotState.SLEEPING
@@ -170,7 +171,11 @@ fun KaeniScreen(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.alpha(if (settings.wakeWordEnabled && hasMicPermission) chromeAlpha else 0f)
+                    modifier = Modifier.alpha(
+                        if ((settings.wakeWordEnabled || settings.deskModeEnabled) &&
+                            hasMicPermission
+                        ) chromeAlpha else 0f
+                    )
                 ) {
                     Box(
                         modifier = Modifier
@@ -348,6 +353,36 @@ fun KaeniScreen(
                             }
                         }
                     }
+
+                    // Desk mode toggle: Kaeni IS the lock screen. Screen
+                    // stays on (dim) so voice wake actually works; Power
+                    // press brings the face back, twice = really lock.
+                    HintPill(
+                        icon = {
+                            Icon(
+                                Icons.Rounded.Mic,
+                                contentDescription = null,
+                                tint = if (settings.deskModeEnabled) {
+                                    accentColor
+                                } else {
+                                    TextPrimary.copy(alpha = 0.55f)
+                                },
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        text = if (settings.deskModeEnabled) {
+                            "وضع المكتب شغال — أنا شاشة القفل، ناديني أو دوس عليّ"
+                        } else {
+                            "فعّل وضع المكتب عشان أبقى شاشة القفل وأسمعك"
+                        },
+                        tint = if (settings.deskModeEnabled) {
+                            accentColor
+                        } else {
+                            TextPrimary.copy(alpha = 0.55f)
+                        },
+                        alpha = if (isSleeping) 0.55f else 0.9f,
+                        onClick = onToggleDeskMode
+                    )
 
                     // Subtle brightness indicator only when awake so user feels responsiveness
                     AnimatedVisibility(
