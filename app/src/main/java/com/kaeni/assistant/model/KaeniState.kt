@@ -1,0 +1,97 @@
+package com.kaeni.assistant.model
+
+/**
+ * High-level visual and behavioral state of the Kaeni robot assistant.
+ */
+enum class RobotState {
+    SLEEPING,
+    LISTENING,
+    THINKING,
+    SPEAKING,
+    ERROR
+}
+
+enum class AiProvider(val displayName: String, val defaultModel: String, val defaultBaseUrl: String) {
+    GEMINI(
+        displayName = "Google Gemini",
+        defaultModel = "gemini-3.5-flash-lite",
+        defaultBaseUrl = "https://generativelanguage.googleapis.com"
+    ),
+    OPENAI_COMPATIBLE(
+        displayName = "OpenAI / متوافق",
+        defaultModel = "gpt-4o-mini",
+        defaultBaseUrl = "https://api.openai.com/v1"
+    )
+}
+
+data class GeminiVoiceOption(
+    val id: String,
+    val label: String
+)
+
+val GeminiVoicePresets = listOf(
+    GeminiVoiceOption("Achird", "ودود"),
+    GeminiVoiceOption("Puck", "حيوي"),
+    GeminiVoiceOption("Sulafat", "دافي"),
+    GeminiVoiceOption("Charon", "هادي ورزين"),
+    GeminiVoiceOption("Zephyr", "مشرق"),
+    GeminiVoiceOption("Leda", "خفيف")
+)
+
+data class KaeniSettings(
+    val provider: AiProvider = AiProvider.GEMINI,
+    val apiKey: String = "",
+    val modelName: String = AiProvider.GEMINI.defaultModel,
+    val baseUrl: String = AiProvider.GEMINI.defaultBaseUrl,
+    val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
+    val useGeminiTts: Boolean = true,
+    val geminiTtsModel: String = DEFAULT_TTS_MODEL,
+    val geminiTtsVoice: String = "Achird",
+    val geminiTtsStyle: String = DEFAULT_TTS_STYLE,
+    val wakeWordEnabled: Boolean = false,
+    val wakeWords: String = "كائني,يا كائني,اصحى",
+    val wakeScreenOnCall: Boolean = true,
+    val phoneActionsEnabled: Boolean = true,
+    val sleepBrightness: Float = 0.06f,
+    val awakeBrightness: Float = 0.70f,
+    val speechRate: Float = 1.0f,
+    val speechPitch: Float = 1.08f,
+    val returnToSleepDelayMs: Long = 1800L,
+    val showCaptions: Boolean = true,
+    val burnInShiftEnabled: Boolean = true,
+    val accentHex: String = "#F2F7FA"
+) {
+    companion object {
+        const val DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+        const val STUDIO_TTS_MODEL = "gemini-3.8-flash-tts"
+        const val DEFAULT_TTS_STYLE =
+            "natural warm authentic Egyptian Arabic accent (Cairene colloquial), friendly relaxed desk companion"
+
+        const val DEFAULT_SYSTEM_PROMPT =
+            "أنت \"كائني\"، مساعد صوتي ذكي ولطيف على شكل روبوت صغير عايش على مكتب المستخدم. " +
+            "اتكلم دايماً بالعامية المصرية الطبيعية الودودة والذكية (لهجة قاهرية يومية طبيعية). " +
+            "ردودك قصيرة وواضحة ومناسبة للنطق الصوتي (جملة أو جملتين إلا لو المستخدم طلب تفاصيل). " +
+            "ممنوع تستخدم علامات تنسيق زي النجوم أو الهاشتاج أو الإيموجي أو القوائم النقطية لأن ردك بيتقرأ بصوت مسموع."
+    }
+}
+
+data class KaeniUiState(
+    val robotState: RobotState = RobotState.SLEEPING,
+    val statusLabel: String = "نايم",
+    val lastUserText: String = "",
+    val lastReplyText: String = "",
+    val partialTranscript: String = "",
+    val errorMessage: String = "",
+    val rmsLevel: Float = 0f,
+    val isServiceRunning: Boolean = false,
+    val isTtsReady: Boolean = false,
+    val isWakeListening: Boolean = false,
+    val hasMicPermission: Boolean = false,
+    val ttsLocaleLabel: String = "",
+    val activeVoiceEngineLabel: String = "Gemini مصري"
+)
+
+data class ChatMessage(
+    val role: String, // "user" or "assistant"
+    val content: String
+)
