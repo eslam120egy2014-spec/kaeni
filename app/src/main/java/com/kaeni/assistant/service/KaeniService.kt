@@ -226,6 +226,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     // Duplicate-utterance guard (normalized)
     private var lastUtteranceNorm = ""
     private var lastUtteranceAtMs = 0L
+    @Volatile private var offlineVoiceFailedGen: Long = -1L
     @Volatile private var pendingPlanSteps: List<TaskPlanner.PlanStep>? = null
     @Volatile private var pendingPlanExpiresMs: Long = 0L
 
@@ -454,6 +455,10 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         settingsRepo = SettingsRepository.getInstance(this)
         powerManager = getSystemService(POWER_SERVICE) as PowerManager
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        // Foreground first: Android gives a short deadline after
+        // startForegroundService; disk inits before it risk
+        // ForegroundServiceDidNotStartInTimeException on slow storage.
+        runCatching { startForegroundSafe() }
         try {
             audioManager.registerAudioRecordingCallback(recordingCallback, mainHandler)
         } catch (_: Exception) {
@@ -1477,6 +1482,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                                 )
                             }
                         }
+                        offlineVoiceFailedGen = gen
                         speakWithDeviceTts(
                             sentences.drop(i).joinToString(" "),
                             gen
@@ -1506,7 +1512,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
      */
     private fun scheduleSpeechWatchdog(gen: Long, text: String) {
         speechWatchdog?.let { mainHandler.removeCallbacks(it) }
-        val estimateMs = (6_000L + text.length * 140L).coerceIn(10_000L, 120_000L)
+        val estimateMs = (15_000L + text.length * 300L).coerceIn(20_000L, 300_000L)
         val watchdog = Runnable {
             speechWatchdog = null
             if (isDestroyed || gen != speechGeneration) return@Runnable
@@ -1823,7 +1829,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private fun speakWithDeviceTts(text: String, gen: Long = speechGeneration) {
         KaeniStateHolder.update { it.copy(activeVoiceEngineLabel = "صوت الجهاز") }
         if ((!isTtsReady || tts == null || !ttsArabicAvailable) &&
-            OfflineEgyptianVoice.isDownloaded(this) && gen == speechGeneration
+            OfflineEgyptianVoice.isDownloaded(this) && gen == speechGeneration &&
+            offlineVoiceFailedGen != gen
         ) {
             KaeniDiagnostics.log("device_tts_unavailable_fallback")
             speak(text, engineOverride = VoiceEngine.OFFLINE_MALE,
@@ -1867,7 +1874,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             rmsAnimJob?.cancel()
             KaeniStateHolder.update { it.copy(rmsLevel = 0f) }
             KaeniDiagnostics.log("device_tts_error")
-            if (OfflineEgyptianVoice.isDownloaded(this) && gen == speechGeneration) {
+            if (OfflineEgyptianVoice.isDownloaded(this) && gen == speechGeneration &&
+                offlineVoiceFailedGen != gen
+            ) {
                 speak(text, engineOverride = VoiceEngine.OFFLINE_MALE,
                     afterSpeech = pendingAfterSpeech)
             } else {

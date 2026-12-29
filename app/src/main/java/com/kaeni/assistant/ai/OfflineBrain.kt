@@ -72,7 +72,7 @@ object OfflineBrain {
     private const val MIN_MODEL_BYTES = 500_000_000L
     private const val MAX_MODEL_BYTES = 600_000_000L
 
-    private const val MAX_TOKENS = 1024
+    private const val MAX_TOKENS = 384
     private const val GENERATION_TIMEOUT_MS = 60_000L
 
     /** Grace for a running generation to finish before the other

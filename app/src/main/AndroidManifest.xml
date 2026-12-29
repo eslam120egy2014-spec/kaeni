@@ -85,6 +85,9 @@
         <package android:name="com.roborock.smart" />
         <package android:name="com.xiaomi.smarthome" />
         <package android:name="com.sdu.didi.psnger" />
+        <package android:name="com.ubercab" />
+        <package android:name="com.google.android.apps.maps" />
+        <package android:name="com.google.android.youtube" />
     </queries>
 
     <application
