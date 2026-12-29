@@ -44,6 +44,10 @@ object LocalReplies {
         if (text.isBlank()) return LocalReply("أيوه يا صاحبي، أنا سامعك. عايز إيه؟", mood = RobotMood.CURIOUS)
         val words = text.split(" ").filter { it.isNotBlank() }
 
+        // 0. Async skills handled by KaeniService (weather/prayer/vision/screen):
+        // LocalReplies only recognises the command; the service fetches and speaks.
+        asyncCommandReply(text)?.let { return it }
+
         // 1. Creative smart local skills (all zero API cost)
         dailyBriefReply(text, batteryPercent, isCharging)?.let { return it }
         focusReply(text)?.let { return it }
@@ -79,16 +83,6 @@ object LocalReplies {
             return LocalReply(batteryReply(batteryPercent, isCharging), mood = mood)
         }
 
-        // 5. Weather: honest offline answer
-        if (text.contains("الجو") || text.contains("الطقس") ||
-            text.contains("هتمطر") || text.contains("درجه الحراره") ||
-            text.contains("الجو حر") || text.contains("الجو برد")
-        ) {
-            return LocalReply(
-                "معرفش الجو من غير نت يا صاحبي، أنا شغال على الجهاز بس. افتح تطبيق الطقس وهتعرف على طول.",
-                mood = RobotMood.CURIOUS
-            )
-        }
 
         // 6. Time & date
         if (text.contains("الساعه كام") || text.contains("كام الساعه") ||
@@ -164,6 +158,71 @@ object LocalReplies {
             smallTalkReply(text)?.let { return it }
         }
 
+        return null
+    }
+
+    // ---- Async commands (service fetches, then speaks) ----
+
+    private fun asyncCommandReply(text: String): LocalReply? {
+        // Prayer first: «الصلاة الجاية» must not fall into generic time.
+        if (text.contains("الصلاه الجايه") || text.contains("الصلاه القادمه") ||
+            text.contains("فاضل علي الصلاه") || text.contains("امتي الصلاه") ||
+            text.contains("الاذان امتي") || text.contains("الاذان الجاي")
+        ) {
+            return LocalReply(
+                reply = "ثانية واحدة يا صاحبي، بشوف الصلاة الجاية.",
+                action = PhoneAction("NEXT_PRAYER", JSONObject()),
+                mood = RobotMood.CURIOUS
+            )
+        }
+        if (text.contains("مواقيت الصلاه") || text.contains("مواعيد الصلاه") ||
+            text.contains("اوقات الصلاه") || text == "الصلاه" ||
+            text.contains("صلوات النهارده")
+        ) {
+            return LocalReply(
+                reply = "ثانية واحدة يا صاحبي، بجيب مواقيت الصلاة.",
+                action = PhoneAction("PRAYER_TIMES", JSONObject()),
+                mood = RobotMood.CURIOUS
+            )
+        }
+        if (text.contains("الجو") || text.contains("الطقس") ||
+            text.contains("هتمطر") || text.contains("درجه الحراره") ||
+            text.contains("الحراره كام")
+        ) {
+            return LocalReply(
+                reply = "ثانية واحدة يا صاحبي، بشوف الجو.",
+                action = PhoneAction("WEATHER", JSONObject()),
+                mood = RobotMood.CURIOUS
+            )
+        }
+        if (text.contains("اقرا الورقه") || text.contains("اقرا اللي قدامك") ||
+            text.contains("مكتوب ايه") || text.contains("اقرا دي")
+        ) {
+            return LocalReply(
+                reply = "حاضر يا صاحبي، بصور وبقرا.",
+                action = PhoneAction("VISION_READ", JSONObject()),
+                mood = RobotMood.FOCUSED
+            )
+        }
+        if (text.contains("ايه اللي قدامك") || text.contains("شايف ايه") ||
+            text.contains("بص حواليك") || text.contains("اوصف اللي قدامك") ||
+            text.contains("صور وشوف")
+        ) {
+            return LocalReply(
+                reply = "حاضر يا صاحبي، ببص حواليّا.",
+                action = PhoneAction("VISION_DESCRIBE", JSONObject()),
+                mood = RobotMood.CURIOUS
+            )
+        }
+        if (text.contains("اقرا الشاشه") || text.contains("ايه اللي علي الشاشه") ||
+            text.contains("الشاشه فيها ايه")
+        ) {
+            return LocalReply(
+                reply = "حاضر يا صاحبي، بقرا الشاشة.",
+                action = PhoneAction("READ_SCREEN", JSONObject()),
+                mood = RobotMood.FOCUSED
+            )
+        }
         return null
     }
 

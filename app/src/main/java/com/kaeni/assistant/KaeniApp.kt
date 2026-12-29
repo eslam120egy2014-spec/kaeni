@@ -12,6 +12,7 @@ import com.kaeni.assistant.data.HabitStore
 import com.kaeni.assistant.data.NotificationInbox
 import com.kaeni.assistant.data.QuickNotesStore
 import com.kaeni.assistant.data.ReminderStore
+import com.kaeni.assistant.data.WeatherPrayer
 
 class KaeniApp : Application() {
 
@@ -25,6 +26,7 @@ class KaeniApp : Application() {
         ReminderStore.init(this)
         QuickNotesStore.init(this)
         FocusManager.init(this)
+        WeatherPrayer.init(this)
         // Internal reminders survive reboot/update: re-arm them.
         ReminderStore.rescheduleAll()
         createNotificationChannel()

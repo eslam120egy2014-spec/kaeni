@@ -8,6 +8,7 @@ composeBom = "2024.12.01"
 coroutines = "1.9.0"
 onnxruntime = "1.22.0"
 mediapipeGenAi = "0.10.35"
+llamacppKotlin = "0.5.3"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -28,6 +29,13 @@ onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime
 # The 547 MB model itself is downloaded once from Settings,
 # it is NOT inside the APK.
 mediapipe-tasks-genai = { group = "com.google.mediapipe", name = "tasks-genai", version.ref = "mediapipeGenAi" }
+# Runs the optional Egyptian brain (MasryGPT-Chat-1.5B GGUF, ~986 MB
+# downloaded on demand, NOT inside the APK) through llama.cpp.
+# The AAR itself is ~23.6 MB: six arm64 .so variants (~5.6 MB each)
+# plus armeabi-v7a/x86/x86_64; this app's abiFilters keep only
+# arm64-v8a + armeabi-v7a, and app/build.gradle.kts excludes the
+# armeabi-v7a copy because MasryBrain refuses 32-bit devices.
+llamacpp-kotlin = { group = "io.github.ljcamargo", name = "llamacpp-kotlin", version.ref = "llamacppKotlin" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

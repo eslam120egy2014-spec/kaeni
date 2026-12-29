@@ -41,7 +41,17 @@ import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.AiResult
 import com.kaeni.assistant.ai.FocusManager
 import com.kaeni.assistant.ai.LocalReplies
+import com.kaeni.assistant.ai.GeminiVision
+import com.kaeni.assistant.ai.MasryBrain
 import com.kaeni.assistant.ai.OfflineBrain
+import com.kaeni.assistant.data.WeatherPrayer
+import com.kaeni.assistant.speech.OfflineStt
+import com.kaeni.assistant.vision.CameraCapture
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.kaeni.assistant.voice.OfflineEgyptianVoice
 import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.HabitStore
@@ -1519,7 +1529,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 showError("محتاج صلاحية الميكروفون عشان أسمعك.")
                 return@post
             }
-            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            val useOfflineStt = OfflineStt.isDownloaded(this) &&
+                (AssistantPrefs.offlineSttPreferred || !hasInternet())
+            if (!useOfflineStt && !SpeechRecognizer.isRecognitionAvailable(this)) {
                 showError("خدمة التعرف على الصوت مش متاحة على الجهاز ده.")
                 return@post
             }
@@ -1552,7 +1564,106 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 )
             }
             setState(RobotState.LISTENING, "بيسمعك")
-            startRecognizer(RecognitionMode.COMMAND)
+            if (useOfflineStt) {
+                listenOfflineStt()
+            } else {
+                startRecognizer(RecognitionMode.COMMAND)
+            }
+        }
+    }
+
+    private fun hasInternet(): Boolean {
+        return try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Midad offline hearing: record 16 kHz mono until ~1.2 s of silence
+     * after speech (max 10 s), transcribe on-device, then run the normal
+     * command pipeline. Any failure falls back to Google recognition
+     * when online, or sleeps quietly when not.
+     */
+    private fun listenOfflineStt() {
+        activeAiJob?.cancel()
+        activeAiJob = serviceScope.launch(Dispatchers.IO) {
+            val pcm = recordPcmUntilSilence()
+            if (isDestroyed) return@launch
+            val text = if (pcm != null) OfflineStt.transcribe(this@KaeniService, pcm) else null
+            mainHandler.post {
+                if (isDestroyed) return@post
+                when {
+                    !text.isNullOrBlank() -> processUserUtterance(text)
+                    hasInternet() && SpeechRecognizer.isRecognitionAvailable(this@KaeniService) -> {
+                        setState(RobotState.LISTENING, "بيسمعك")
+                        startRecognizer(RecognitionMode.COMMAND)
+                    }
+                    else -> goToSleep(clearError = true)
+                }
+            }
+        }
+    }
+
+    private fun recordPcmUntilSilence(): ShortArray? {
+        val sampleRate = OfflineStt.SAMPLE_RATE
+        val minBuffer = AudioRecord.getMinBufferSize(
+            sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuffer <= 0) return null
+        var recorder: AudioRecord? = null
+        return try {
+            recorder = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                sampleRate, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuffer, sampleRate) // ~1 s buffer
+            )
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) return null
+            recorder.startRecording()
+            val chunks = mutableListOf<ShortArray>()
+            var total = 0
+            var heardSpeech = false
+            var silentMs = 0
+            val chunk = ShortArray(sampleRate / 10) // 100 ms
+            val maxSamples = sampleRate * 10
+            while (total < maxSamples && !isDestroyed) {
+                val read = recorder.read(chunk, 0, chunk.size)
+                if (read <= 0) break
+                chunks += chunk.copyOf(read)
+                total += read
+                var peak = 0
+                for (i in 0 until read) {
+                    val v = kotlin.math.abs(chunk[i].toInt())
+                    if (v > peak) peak = v
+                }
+                if (peak > 900) {
+                    heardSpeech = true
+                    silentMs = 0
+                } else if (heardSpeech) {
+                    silentMs += 100
+                    if (silentMs >= 1200) break
+                } else if (total > sampleRate * 4) {
+                    break // nobody spoke
+                }
+            }
+            if (!heardSpeech || total == 0) return null
+            val out = ShortArray(total)
+            var offset = 0
+            for (c in chunks) {
+                c.copyInto(out, offset)
+                offset += c.size
+            }
+            out
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { recorder?.stop() } catch (_: Exception) {}
+            try { recorder?.release() } catch (_: Exception) {}
         }
     }
 
@@ -2055,6 +2166,33 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
     // ---- AI processing ----
 
+    /**
+     * Daily-talk offline brain: MasryGPT when chosen and downloaded,
+     * else the small Qwen; each falls back to the other on failure.
+     * Never keeps both engines alive (RAM): MasryBrain.close() /
+     * OfflineBrain release happen inside their ask paths on switch.
+     */
+    private suspend fun askOfflineBrain(
+        history: List<ChatMessage>,
+        userText: String
+    ): String? {
+        val preferMasry = AssistantPrefs.offlineBrainChoice == "masry"
+        if (preferMasry && MasryBrain.isDownloaded(this)) {
+            MasryBrain.ask(this, history, userText)?.let { return it }
+            if (OfflineBrain.isDownloaded(this)) {
+                return OfflineBrain.ask(this, history, userText)
+            }
+            return null
+        }
+        if (OfflineBrain.isDownloaded(this)) {
+            OfflineBrain.ask(this, history, userText)?.let { return it }
+        }
+        if (MasryBrain.isDownloaded(this)) {
+            return MasryBrain.ask(this, history, userText)
+        }
+        return null
+    }
+
     private fun processUserUtterance(userText: String) {
         wakeEngine?.stop()
         val now = System.currentTimeMillis()
@@ -2149,7 +2287,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
         val historySnapshot = conversationHistory.toList()
         val offlineReady = AssistantPrefs.offlineBrainEnabled &&
-            OfflineBrain.isDownloaded(this)
+            (OfflineBrain.isDownloaded(this) || MasryBrain.isDownloaded(this))
         val hardQuestion = OfflineBrain.isHardQuestion(userText)
 
         activeAiJob?.cancel()
@@ -2159,7 +2297,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             var mood: RobotMood? = null
 
             if (offlineReady && !hardQuestion) {
-                reply = OfflineBrain.ask(this@KaeniService, historySnapshot, userText)
+                reply = askOfflineBrain(historySnapshot, userText)
                 if (reply != null) mood = RobotMood.HAPPY
             }
             if (reply == null) {
@@ -2180,7 +2318,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                     }
                     is AiResult.Error -> {
                         if (offlineReady) {
-                            reply = OfflineBrain.ask(this@KaeniService, historySnapshot, userText)
+                            reply = askOfflineBrain(historySnapshot, userText)
                         }
                         if (reply == null) {
                             val message = when {
@@ -2235,6 +2373,13 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         allowFollowUp: Boolean
     ) {
         val executableAction = if (phoneActionsEnabled) action else null
+        // Async skills: speak the short acknowledgement, fetch, then speak the result.
+        if (executableAction != null && executableAction.type in ASYNC_ACTION_TYPES) {
+            speak(reply, afterSpeech = {
+                if (!isDestroyed) executeAsyncAction(executableAction)
+            })
+            return
+        }
         val isInstantInternal = executableAction != null &&
             executableAction.type in setOf("FLASHLIGHT", "VOLUME", "REMEMBER", "ADD_NOTE", "ADD_REMINDER", "START_FOCUS", "STOP_FOCUS")
         if (isInstantInternal && executableAction != null) {
@@ -2267,6 +2412,79 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         speak(reply, afterSpeech = after)
     }
 
+    /** Weather / prayer / vision / read-screen: fetch off the main thread, then speak. */
+    private fun executeAsyncAction(action: PhoneAction) {
+        setState(RobotState.THINKING, "بيفكر")
+        activeAiJob?.cancel()
+        activeAiJob = serviceScope.launch {
+            val settings = settingsRepo.settings.value
+            val spoken: String = try {
+                when (action.type) {
+                    "WEATHER" -> WeatherPrayer.spokenWeather(
+                        AssistantPrefs.latitude, AssistantPrefs.longitude,
+                        AssistantPrefs.cityName
+                    )
+                    "PRAYER_TIMES" -> WeatherPrayer.spokenPrayerTimes(
+                        AssistantPrefs.latitude, AssistantPrefs.longitude
+                    )
+                    "NEXT_PRAYER" -> WeatherPrayer.spokenNextPrayer(
+                        AssistantPrefs.latitude, AssistantPrefs.longitude
+                    )
+                    "READ_SCREEN" -> {
+                        if (!KaeniAccessibilityService.isEnabled()) {
+                            "خدمة التحكم الأعمق مش مفعّلة يا صاحبي. فعّلها من إعدادات كائني قسم التحكم الأعمق لو عايزني أقرا الشاشة."
+                        } else {
+                            val screenText = KaeniAccessibilityService.readScreenText()
+                            if (screenText.isBlank()) {
+                                "الشاشة مفيهاش نص أقراه يا صاحبي."
+                            } else {
+                                "اللي على الشاشة: $screenText"
+                            }
+                        }
+                    }
+                    "VISION_DESCRIBE", "VISION_READ" -> {
+                        val key = settings.apiKey.trim()
+                        when {
+                            key.isBlank() ->
+                                "محتاج مفتاح Gemini المجاني في الإعدادات عشان أشوف وأوصف يا صاحبي."
+                            ContextCompat.checkSelfPermission(
+                                this@KaeniService, Manifest.permission.CAMERA
+                            ) != PackageManager.PERMISSION_GRANTED ->
+                                "محتاج إذن الكاميرا يا صاحبي. فعّله من إعدادات كائني قسم الكاميرا."
+                            else -> {
+                                val jpeg = CameraCapture.captureJpeg(this@KaeniService)
+                                if (jpeg == null) {
+                                    "معرفتش أصور دلوقتي يا صاحبي، جرب تاني ووشي في المقدمة."
+                                } else {
+                                    val question = if (action.type == "VISION_READ") {
+                                        "اقرا النص المكتوب في الصورة دي بالعربي زي ما هو، ولو مفيش نص قول مفيش نص واضح."
+                                    } else {
+                                        "اوصف اللي قدامك في جملة أو اتنين بالعامية المصرية."
+                                    }
+                                    val result = GeminiVision.describe(
+                                        key, settings.modelName, jpeg, question
+                                    )
+                                    result.getOrElse {
+                                        it.localizedMessage
+                                            ?: "معرفتش أوصف الصورة دلوقتي يا صاحبي."
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else -> "الأمر ده مش معروف يا صاحبي."
+                }
+            } catch (e: Exception) {
+                e.localizedMessage ?: "حصلت مشكلة يا صاحبي، جرب تاني."
+            }
+            if (isDestroyed) return@launch
+            KaeniStateHolder.update {
+                it.copy(lastReplyText = spoken, robotMood = RobotMood.HAPPY)
+            }
+            speak(spoken)
+        }
+    }
+
     private fun batteryState(): Pair<Int?, Boolean> {
         val intent = registerReceiver(
             null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)
@@ -2286,6 +2504,17 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 KaeniStateHolder.update { it.copy(statusLabel = res.description) }
                 if (action.type == "START_FOCUS" || action.type == "STOP_FOCUS") {
                     syncFocusTicker()
+                }
+                // Optional deeper control (off by default + accessibility
+                // service must be enabled by the user): press Send in the
+                // WhatsApp chat Kaeni just opened with the text ready.
+                if ((action.type == "WHATSAPP_TO_NAME" || action.type == "OPEN_WHATSAPP") &&
+                    AssistantPrefs.autoSendWhatsApp &&
+                    KaeniAccessibilityService.isEnabled()
+                ) {
+                    mainHandler.postDelayed({
+                        if (!isDestroyed) KaeniAccessibilityService.clickWhatsAppSend()
+                    }, 1800L)
                 }
             }
             is ActionResult.Failed -> {
@@ -2340,6 +2569,10 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_TEST_OFFLINE_BRAIN =
             "com.kaeni.assistant.action.TEST_OFFLINE_BRAIN"
 
+        private val ASYNC_ACTION_TYPES = setOf(
+            "WEATHER", "PRAYER_TIMES", "NEXT_PRAYER",
+            "VISION_DESCRIBE", "VISION_READ", "READ_SCREEN"
+        )
         private const val NOTIFICATION_ID = 1001
         private const val DESK_RELAUNCH_DELAY_MS = 600L
         private const val DESK_RELAUNCH_ESCAPE_WINDOW_MS = 4_000L

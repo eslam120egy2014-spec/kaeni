@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Optional deeper control, OFF by default.
+
+  Android only runs this service after the user personally enables
+  «كائني» in Settings → Accessibility; the app cannot switch it on
+  itself. Permissions are kept to the minimum the two features need:
+
+  - canRetrieveWindowContent: required to find WhatsApp's send
+    button and to read the current screen's text on explicit
+    request. Reading happens on-device only; nothing is stored or
+    sent anywhere (see KaeniAccessibilityService).
+  - No gestures, no key-event filtering, no touch exploration:
+    a plain ACTION_CLICK on the send button needs none of them.
+  - Only window-state events are requested, and the service ignores
+    even those; there is no background monitoring of screen content.
+  - flagReportViewIds lets the service recognise WhatsApp's send
+    button by its view id (…:id/send) instead of guessing by label.
+    flagRetrieveInteractiveWindows is deliberately NOT set, so only
+    the active window is ever visible to the service.
+
+  The caller must add @string/accessibility_service_description to
+  res/values/strings.xml — it is the explanation Android shows the
+  user on the enable screen, so it must say plainly what enabling
+  allows (pressing WhatsApp's send button, reading the current
+  screen's text on request, on-device only).
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds"
+    android:canPerformGestures="false"
+    android:canRequestFilterKeyEvents="false"
+    android:canRequestTouchExplorationMode="false"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="100" />

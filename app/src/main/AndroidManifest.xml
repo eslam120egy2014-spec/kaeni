@@ -24,6 +24,10 @@
          Granted by the user from Kaeni's settings, WhatsApp section;
          contacts never leave the phone. -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <!-- «إيه اللي قدامك»: one photo on voice command, sent to the
+         user's own Gemini key for description, never saved.
+         Granted by the user from Kaeni's settings. -->
+    <uses-permission android:name="android.permission.CAMERA" />
     <!-- Internal reminders only: Kaeni speaking a reminder at its
          time («فكرني بكرة الساعة خمسة»). The wake-up alarm stays
          the phone's own alarm app, which is more reliable. On
@@ -36,6 +40,9 @@
     <uses-feature
         android:name="android.hardware.microphone"
         android:required="true" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
 
     <queries>
         <intent>
@@ -121,6 +128,25 @@
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
+        </service>
+
+        <!-- Optional deeper control, OFF until the user enables it
+             himself in Android accessibility settings: press Send in
+             WhatsApp after Kaeni opens the chat, and read the current
+             screen aloud on command. On-device only, nothing stored
+             or sent anywhere. -->
+        <service
+            android:name=".service.KaeniAccessibilityService"
+            android:enabled="true"
+            android:exported="false"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
         </service>
 
         <!-- Internal reminder delivery + re-arm after boot/update.

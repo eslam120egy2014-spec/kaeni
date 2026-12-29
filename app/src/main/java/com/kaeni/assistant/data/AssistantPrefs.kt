@@ -24,6 +24,12 @@ object AssistantPrefs {
     private const val KEY_LAST_MORNING_GREETING_DATE = "last_morning_greeting_date"
     private const val KEY_HABIT_LEARNING_ENABLED = "habit_learning_enabled"
     private const val KEY_OFFLINE_BRAIN_ENABLED = "offline_brain_enabled"
+    private const val KEY_CITY_NAME = "city_name"
+    private const val KEY_LATITUDE = "latitude"
+    private const val KEY_LONGITUDE = "longitude"
+    private const val KEY_AUTO_SEND_WHATSAPP = "auto_send_whatsapp"
+    private const val KEY_OFFLINE_STT_PREFERRED = "offline_stt_preferred"
+    private const val KEY_OFFLINE_BRAIN_CHOICE = "offline_brain_choice"
 
     @Volatile
     private var prefs: SharedPreferences? = null
@@ -140,4 +146,37 @@ object AssistantPrefs {
         set(value) {
             prefs?.edit()?.putBoolean(KEY_OFFLINE_BRAIN_ENABLED, value)?.apply()
         }
+
+    // ---- Weather / prayer location (default: Giza) ----
+    var cityName: String
+        get() = prefs?.getString(KEY_CITY_NAME, "الجيزة").orEmpty().ifBlank { "الجيزة" }
+        set(value) { prefs?.edit()?.putString(KEY_CITY_NAME, value.trim())?.apply() }
+
+    var latitude: Double
+        get() = prefs?.getFloat(KEY_LATITUDE, 30.0131f)?.toDouble() ?: 30.0131
+        set(value) { prefs?.edit()?.putFloat(KEY_LATITUDE, value.toFloat())?.apply() }
+
+    var longitude: Double
+        get() = prefs?.getFloat(KEY_LONGITUDE, 31.2089f)?.toDouble() ?: 31.2089
+        set(value) { prefs?.edit()?.putFloat(KEY_LONGITUDE, value.toFloat())?.apply() }
+
+    /**
+     * Optional deeper control: after opening a WhatsApp chat with the
+     * text ready, press Send via the accessibility service. OFF by
+     * default; only works if the user also enabled Kaeni's
+     * accessibility service in Android settings himself.
+     */
+    var autoSendWhatsApp: Boolean
+        get() = prefs?.getBoolean(KEY_AUTO_SEND_WHATSAPP, false) ?: false
+        set(value) { prefs?.edit()?.putBoolean(KEY_AUTO_SEND_WHATSAPP, value)?.apply() }
+
+    /** Prefer Midad offline hearing even when online (default: Google, Midad when offline). */
+    var offlineSttPreferred: Boolean
+        get() = prefs?.getBoolean(KEY_OFFLINE_STT_PREFERRED, false) ?: false
+        set(value) { prefs?.edit()?.putBoolean(KEY_OFFLINE_STT_PREFERRED, value)?.apply() }
+
+    /** Which offline brain answers daily talk: "small" (Qwen 0.5B) or "masry" (MasryGPT 1.5B). */
+    var offlineBrainChoice: String
+        get() = prefs?.getString(KEY_OFFLINE_BRAIN_CHOICE, "small") ?: "small"
+        set(value) { prefs?.edit()?.putString(KEY_OFFLINE_BRAIN_CHOICE, value)?.apply() }
 }

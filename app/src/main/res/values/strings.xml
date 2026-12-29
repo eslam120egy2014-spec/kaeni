@@ -11,5 +11,7 @@
     <string name="notif_action_wake">صحيه</string>
     <string name="notif_action_sleep">نومه</string>
     <string name="notif_action_stop">إيقاف</string>
+    <string name="accessibility_service_label">كائني — تحكم أعمق (اختياري)</string>
+    <string name="accessibility_service_description">اختياري ومقفول لحد ما تفعّله بنفسك. لو فعّلته، كائني يقدر يدوس إرسال في واتساب بعد ما يفتح المحادثة بالنص الجاهز، ويقرا نص الشاشة الحالية بصوت لما تقوله «اقرا الشاشة». القراءة على موبايلك بس، مفيش حاجة بتتحفظ ولا بتتبعت لأي سيرفر، وتقدر تقفله في أي وقت من هنا.</string>
 </resources>
 

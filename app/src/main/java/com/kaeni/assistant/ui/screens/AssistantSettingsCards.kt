@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import com.kaeni.assistant.actions.ContactsHelper
+import com.kaeni.assistant.ai.MasryBrain
 import com.kaeni.assistant.ai.OfflineBrain
 import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.HabitStore
@@ -63,7 +64,11 @@ import com.kaeni.assistant.data.NotificationInbox
 import com.kaeni.assistant.data.ReminderStore
 import com.kaeni.assistant.home.HomeAssistantClient
 import com.kaeni.assistant.model.KaeniUiState
+import com.kaeni.assistant.service.KaeniAccessibilityService
 import com.kaeni.assistant.service.KaeniService
+import com.kaeni.assistant.speech.OfflineStt
+import androidx.core.content.ContextCompat
+import android.content.pm.PackageManager
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -91,9 +96,14 @@ fun AssistantSettingsCards(accentColor: Color, uiState: KaeniUiState) {
     MorningGreetingCard(accentColor)
     HabitsCard(accentColor)
     OfflineBrainCard(accentColor, uiState)
+    MasryBrainCard(accentColor)
     MemoryCard(accentColor)
     WhatsAppCard(accentColor)
     NotificationsCard(accentColor)
+    WeatherPrayerCard(accentColor)
+    VisionCard(accentColor)
+    OfflineSttCard(accentColor)
+    AccessibilityCard(accentColor)
     SmartHomeCard(accentColor)
 }
 
@@ -824,6 +834,274 @@ private fun OfflineBrainCard(accentColor: Color, uiState: KaeniUiState) {
                     Text(text = "امسحه من الموبايل", color = ErrorAmber, fontSize = 13.sp)
                 }
             }
+        }
+    }
+}
+
+
+@Composable
+private fun MasryBrainCard(accentColor: Color) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var downloaded by remember { mutableStateOf(MasryBrain.isDownloaded(context)) }
+    var downloading by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf(0f) }
+    var message by remember { mutableStateOf("") }
+    var useMasry by remember { mutableStateOf(AssistantPrefs.offlineBrainChoice == "masry") }
+    val canRun = remember { MasryBrain.deviceCanRun(context) }
+    AssistantCard(title = "المخ المصري (MasryGPT)") {
+        Text(
+            text = "مخ مصري متخصص ${MasryBrain.MODEL_DISPLAY_NAME} متدرب على عامية مصرية، " +
+                "بيتحمل مرة واحدة (${MasryBrain.MODEL_SIZE_LABEL}) وبيفضل على الموبايل، " +
+                "ومصريته أحسن بكتير من المخ الصغير. الحقيقة: أبطأ حوالي ٣ مرات " +
+                "(الرد بياخد ثواني)، وبياكل رام حوالي ١.٣–١.٨ جيجا وهو بيرد ويسخّن " +
+                "الموبايل مع الكلام الطويل، ولسه نموذج صغير ممكن يغلط بثقة. " +
+                "نزّله على واي فاي، واختار تحت مين يرد على الكلام اليومي.",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        if (!canRun) {
+            Text(
+                text = "الموبايل ده رامه أو معالجه مش كفاية للمخ المصري، فالتحميل مقفول.",
+                color = ErrorAmber, fontSize = 12.sp, lineHeight = 17.sp
+            )
+        }
+        AssistantSwitchRow(
+            label = "المخ المصري هو اللي يرد على الكلام اليومي",
+            checked = useMasry,
+            accentColor = accentColor
+        ) {
+            useMasry = it
+            AssistantPrefs.offlineBrainChoice = if (it) "masry" else "small"
+        }
+        if (downloading) {
+            LinearProgressIndicator(
+                progress = { progress.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth(),
+                color = accentColor
+            )
+            Text(
+                text = "بيتحمل… ${(progress * 100).toInt()}٪ (لو وقف، كمل من هنا وهيكمل من مكانه)",
+                color = TextSecondary, fontSize = 12.sp
+            )
+        }
+        if (message.isNotBlank()) {
+            Text(text = message, color = TextPrimary, fontSize = 12.sp, lineHeight = 17.sp)
+        }
+        if (!downloaded) {
+            Button(
+                onClick = {
+                    downloading = true
+                    message = ""
+                    scope.launch {
+                        val result = MasryBrain.download(context) { progress = it }
+                        downloading = false
+                        downloaded = MasryBrain.isDownloaded(context)
+                        message = if (result.isSuccess) {
+                            "المخ المصري وصل ✓ فعّل المفتاح اللي فوق عشان يرد هو."
+                        } else {
+                            "التحميل مكملش، جرب تاني على واي فاي وهيكمل من مكانه."
+                        }
+                    }
+                },
+                enabled = !downloading && canRun,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accentColor,
+                    contentColor = SurfaceDark
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(text = "حمّل المخ المصري (${MasryBrain.MODEL_SIZE_LABEL})", fontSize = 13.sp)
+            }
+        } else {
+            Text(text = "المخ المصري موجود على الموبايل ✓", color = accentColor, fontSize = 13.sp)
+            OutlinedButton(
+                onClick = {
+                    scope.launch {
+                        MasryBrain.deleteModel(context)
+                        downloaded = false
+                        message = "اتمسح المخ المصري من الموبايل."
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp, ErrorAmber.copy(alpha = 0.5f)
+                )
+            ) {
+                Text(text = "امسحه من الموبايل", color = ErrorAmber, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun WeatherPrayerCard(accentColor: Color) {
+    var city by remember { mutableStateOf(AssistantPrefs.cityName) }
+    var lat by remember { mutableStateOf(AssistantPrefs.latitude.toString()) }
+    var lon by remember { mutableStateOf(AssistantPrefs.longitude.toString()) }
+    AssistantCard(title = "الطقس ومواقيت الصلاة") {
+        Text(
+            text = "قوله «الجو إيه» أو «مواقيت الصلاة» أو «الصلاة الجاية إمتى» فيجيبها حقيقية مجاناً من غير مفتاح (Open-Meteo وAladhan)، وآخر نتيجة بتتحفظ على الموبايل لو النت وقع. الموقع الافتراضي الجيزة، غيّر المدينة والإحداثيات لو انت في حتة تانية.",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        OutlinedTextField(
+            value = city,
+            onValueChange = { city = it; AssistantPrefs.cityName = it },
+            label = { Text("المدينة") }, singleLine = true,
+            colors = assistantFieldColors(accentColor), modifier = Modifier.fillMaxWidth()
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = lat,
+                onValueChange = { lat = it; it.toDoubleOrNull()?.let { v -> AssistantPrefs.latitude = v } },
+                label = { Text("خط العرض") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                colors = assistantFieldColors(accentColor), modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = lon,
+                onValueChange = { lon = it; it.toDoubleOrNull()?.let { v -> AssistantPrefs.longitude = v } },
+                label = { Text("خط الطول") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                colors = assistantFieldColors(accentColor), modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun VisionCard(accentColor: Color) {
+    val context = LocalContext.current
+    var granted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { result -> granted = result }
+    AssistantCard(title = "الكاميرا — يشوف ويقرا") {
+        Text(
+            text = "قوله «إيه اللي قدامك» فيصور صورة واحدة ويوصفها، أو «اقرا الورقة دي» فيقرا المكتوب. الصورة بتتبعت لمفتاح Gemini المجاني بتاعك بس عشان تتوصف، ومبتتحفظش على الموبايل بعد الإرسال. محتاج إذن الكاميرا ومفتاح Gemini في الإعدادات، ووش كائني يكون في المقدمة وقت التصوير.",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        PermissionRow(
+            granted = granted,
+            grantedText = "إذن الكاميرا مفعّل ✓",
+            requestText = "فعّل إذن الكاميرا",
+            accentColor = accentColor,
+            onClick = { launcher.launch(Manifest.permission.CAMERA) }
+        )
+    }
+}
+
+@Composable
+private fun OfflineSttCard(accentColor: Color) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var downloaded by remember { mutableStateOf(OfflineStt.isDownloaded(context)) }
+    var downloading by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf(0f) }
+    var message by remember { mutableStateOf("") }
+    var preferred by remember { mutableStateOf(AssistantPrefs.offlineSttPreferred) }
+    AssistantCard(title = "السماع الأوفلاين (اختياري)") {
+        Text(
+            text = "نموذج ${OfflineStt.MODEL_DISPLAY_NAME} بيتحمل مرة واحدة (${OfflineStt.MODEL_SIZE_LABEL}) ويفضل على الموبايل عشان كائني يفهم كلامك من غير نت. بصراحة: فهمه للمصري أضعف من معرف جوجل، فهو بديل وقت قطع النت مش بديل كامل. الأحسن تنزّله على واي فاي، وتقدر تمسحه أي وقت.",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        Text(
+            text = OfflineStt.MODEL_ATTRIBUTION,
+            color = TextSecondary, fontSize = 11.sp, lineHeight = 15.sp
+        )
+        AssistantSwitchRow(
+            label = "استخدم السماع الأوفلاين دايماً (مش بس وقت قطع النت)",
+            checked = preferred,
+            accentColor = accentColor
+        ) {
+            preferred = it
+            AssistantPrefs.offlineSttPreferred = it
+        }
+        if (downloading) {
+            LinearProgressIndicator(
+                progress = { progress.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth(), color = accentColor
+            )
+            Text(text = "بيتحمل… ${(progress * 100).toInt()}٪", color = TextSecondary, fontSize = 12.sp)
+        }
+        if (message.isNotBlank()) {
+            Text(text = message, color = TextPrimary, fontSize = 12.sp, lineHeight = 17.sp)
+        }
+        if (!downloaded) {
+            Button(
+                onClick = {
+                    downloading = true; message = ""
+                    scope.launch {
+                        val result = OfflineStt.download(context) { progress = it }
+                        downloading = false
+                        downloaded = OfflineStt.isDownloaded(context)
+                        message = if (result.isSuccess) {
+                            "نزل نموذج السماع الأوفلاين على الموبايل."
+                        } else {
+                            result.exceptionOrNull()?.localizedMessage ?: "التحميل فشل، جرب على واي فاي ثابت."
+                        }
+                    }
+                },
+                enabled = !downloading,
+                colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = SurfaceDark),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(text = "حمّل السماع الأوفلاين (${OfflineStt.MODEL_SIZE_LABEL})", fontSize = 13.sp)
+            }
+        } else {
+            Text(text = "نموذج السماع الأوفلاين موجود على الموبايل ✓", color = accentColor, fontSize = 13.sp)
+            OutlinedButton(
+                onClick = {
+                    OfflineStt.deleteModel(context)
+                    downloaded = OfflineStt.isDownloaded(context)
+                    message = "اتمسح نموذج السماع الأوفلاين من الموبايل."
+                },
+                modifier = Modifier.fillMaxWidth(),
+                border = androidx.compose.foundation.BorderStroke(1.dp, ErrorAmber.copy(alpha = 0.5f))
+            ) {
+                Text(text = "امسحه من الموبايل", color = ErrorAmber, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccessibilityCard(accentColor: Color) {
+    val context = LocalContext.current
+    var autoSend by remember { mutableStateOf(AssistantPrefs.autoSendWhatsApp) }
+    var serviceOn by remember { mutableStateOf(KaeniAccessibilityService.isEnabled()) }
+    LaunchedEffect(Unit) { serviceOn = KaeniAccessibilityService.isEnabled() }
+    AssistantCard(title = "التحكم الأعمق (اختياري ومقفول)") {
+        Text(
+            text = "الخصوصية بصراحة: دي خدمة وصول من أندرويد، مقفولة ومش هتشتغل غير لو فعّلتها بنفسك من إعدادات أندرويد. لو فعّلتها، كائني يقدر يدوس إرسال في واتساب بعد ما يفتح المحادثة بالنص الجاهز، ويقرا نص الشاشة الحالية بصوت لما تقوله «اقرا الشاشة». القراءة على موبايلك بس، مفيش حاجة بتتحفظ ولا بتتبعت لأي سيرفر، وتقدر تقفلها في أي وقت من نفس المكان.",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        Text(
+            text = if (serviceOn) "خدمة التحكم الأعمق مفعّلة ✓" else "خدمة التحكم الأعمق مش مفعّلة.",
+            color = if (serviceOn) accentColor else TextSecondary, fontSize = 13.sp
+        )
+        OutlinedButton(
+            onClick = {
+                runCatching {
+                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            border = androidx.compose.foundation.BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+        ) {
+            Text(text = "افتح إعدادات الوصول في أندرويد", color = accentColor, fontSize = 13.sp)
+        }
+        AssistantSwitchRow(
+            label = "ابعت واتساب بنفسك (يدوس إرسال)",
+            checked = autoSend,
+            accentColor = accentColor
+        ) {
+            autoSend = it
+            AssistantPrefs.autoSendWhatsApp = it
         }
     }
 }
