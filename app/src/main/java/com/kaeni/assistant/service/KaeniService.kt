@@ -69,6 +69,8 @@ import com.kaeni.assistant.model.RobotMood
 import com.kaeni.assistant.model.RobotState
 import com.kaeni.assistant.model.VoiceEngine
 import com.kaeni.assistant.util.ArabicText
+import com.kaeni.assistant.util.KaeniDiagnostics
+import com.kaeni.assistant.model.AiProvider
 import com.kaeni.assistant.wake.WakePhrase
 import com.kaeni.assistant.wake.WakeWordEngine
 import kotlinx.coroutines.CancellationException
@@ -183,6 +185,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private var rmsAnimJob: Job? = null
     private var focusTickerJob: Job? = null
     @Volatile private var isTtsReady = false
+    @Volatile private var ttsArabicAvailable = false
+    @Volatile private var ttsReinitTried = false
     @Volatile private var isDestroyed = false
     @Volatile private var foregroundStarted = false
     // Offline (Midad) command recording: cancellable from any thread.
@@ -452,6 +456,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {
         }
         AssistantPrefs.init(this)
+        KaeniDiagnostics.init(this)
+        KaeniDiagnostics.log("service_create")
         MemoryStore.init(this)
         HabitStore.init(this)
         ReminderStore.init(this)
@@ -766,8 +772,14 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         wakeEngineInitJob?.cancel()
         wakeEngineWaiters.clear()
         stopAllListening()
-        OfflineEgyptianVoice.close()
-        OfflineBrain.close()
+        // Close every engine, off the main thread: MasryBrain and
+        // OfflineStt were never closed, and voice close() can block.
+        Thread {
+            runCatching { OfflineEgyptianVoice.close() }
+            runCatching { OfflineBrain.close() }
+            runCatching { MasryBrain.close() }
+            runCatching { OfflineStt.close() }
+        }.start()
         destroySpeechRecognizer()
         stopMediaPlayer()
         abandonAudioFocus()
@@ -1129,6 +1141,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
         if (status != TextToSpeech.SUCCESS) {
             isTtsReady = false
+            ttsArabicAvailable = false
+            KaeniDiagnostics.log("tts_init_failed", "status=$status")
+            if (!ttsReinitTried) {
+                ttsReinitTried = true
+                mainHandler.postDelayed({ if (!isDestroyed) initTts() }, 3000L)
+            }
             KaeniStateHolder.update {
                 it.copy(isTtsReady = false, ttsLocaleLabel = "صوت الجهاز غير متاح")
             }
@@ -1229,6 +1247,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         })
 
         isTtsReady = true
+        ttsArabicAvailable = chosen != null
+        KaeniDiagnostics.log("tts_ready", "arabic=${chosen != null}")
         val label = when {
             chosen == null -> "العربية غير مثبتة بالجهاز"
             chosen.country == "EG" -> "عربي مصري (الجهاز)$chosenVoiceLabel"
@@ -1275,6 +1295,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         scheduleSpeechWatchdog(gen, text)
 
         if (engine == VoiceEngine.DEVICE) {
+            // Never silent: a downloaded Egyptian voice beats a
+            // device TTS that is not ready or has no Arabic.
+            if ((!isTtsReady || !ttsArabicAvailable) &&
+                OfflineEgyptianVoice.isDownloaded(this)
+            ) {
+                KaeniDiagnostics.log("speak_fallback_offline_voice")
+                speak(text, isTest, VoiceEngine.OFFLINE_MALE, afterSpeech)
+                return
+            }
             speakWithDeviceTts(text, gen)
             return
         }
@@ -1698,6 +1727,14 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
     private fun speakWithDeviceTts(text: String, gen: Long = speechGeneration) {
         KaeniStateHolder.update { it.copy(activeVoiceEngineLabel = "صوت الجهاز") }
+        if ((!isTtsReady || tts == null || !ttsArabicAvailable) &&
+            OfflineEgyptianVoice.isDownloaded(this) && gen == speechGeneration
+        ) {
+            KaeniDiagnostics.log("device_tts_unavailable_fallback")
+            speak(text, engineOverride = VoiceEngine.OFFLINE_MALE,
+                afterSpeech = pendingAfterSpeech)
+            return
+        }
         if (!isTtsReady || tts == null) {
             KaeniStateHolder.update { it.copy(lastReplyText = text) }
             setState(RobotState.SPEAKING, "بيتكلم")
@@ -1726,9 +1763,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
         if (result == TextToSpeech.ERROR) {
             if (currentUtteranceId == utteranceId) currentUtteranceId = null
-            mainHandler.postDelayed({
-                if (!isDestroyed && gen == speechGeneration) finishSpeech()
-            }, 2200L)
+            KaeniDiagnostics.log("device_tts_error")
+            if (OfflineEgyptianVoice.isDownloaded(this) && gen == speechGeneration) {
+                speak(text, engineOverride = VoiceEngine.OFFLINE_MALE,
+                    afterSpeech = pendingAfterSpeech)
+            } else {
+                mainHandler.postDelayed({
+                    if (!isDestroyed && gen == speechGeneration) finishSpeech()
+                }, 2200L)
+            }
         }
     }
 
@@ -2950,12 +2993,25 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                         showError("مسمعتكش كويس يا صاحبي. ناديني وقولها تاني على مهلك.")
                     }
                 }
-                SpeechRecognizer.ERROR_AUDIO -> showError("مشكلة في الميكروفون، جرب تاني.")
+                SpeechRecognizer.ERROR_AUDIO,
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                    KaeniDiagnostics.log("recognizer_error", "code=$error")
+                    if (canFallbackOffline) {
+                        hearingFallbackTried = true
+                        mainHandler.postDelayed({
+                            if (!isDestroyed) {
+                                setState(RobotState.LISTENING, "بيسمعك من الموبايل")
+                                listenOfflineStt()
+                            }
+                        }, 400L)
+                    } else {
+                        showError("الميكروفون مشغول لحظة يا صاحبي، ناديني تاني.")
+                    }
+                }
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                     KaeniStateHolder.update { it.copy(hasMicPermission = false) }
                     showError("صلاحية الميكروفون مطلوبة.")
                 }
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> showError("الميكروفون مشغول لحظة، جرب تاني.")
                 else -> showError("مسمعتكش كويس يا صاحبي. ناديني وقولها تاني على مهلك.")
             }
         }
@@ -3446,12 +3502,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             if (!powerManager.isInteractive &&
                 !settingsRepo.settings.value.deskModeEnabled
             ) {
+                scheduleWakeWordRetry(30_000L)
                 return@Runnable
             }
-            if (KaeniStateHolder.uiState.value.robotState != RobotState.SLEEPING) {
+            if (KaeniStateHolder.uiState.value.robotState != RobotState.SLEEPING ||
+                KaeniStateHolder.uiState.value.isEnrollingWakeWord
+            ) {
+                scheduleWakeWordRetry(5_000L)
                 return@Runnable
             }
-            if (KaeniStateHolder.uiState.value.isEnrollingWakeWord) return@Runnable
             if (!startRecognizer(RecognitionMode.WAKE_WORD)) {
                 consecutiveWakeFailures =
                     (consecutiveWakeFailures + 1).coerceAtMost(8)
@@ -3536,6 +3595,43 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         return null
     }
 
+    /**
+     * Offline brain with a hard total budget and a spoken "thinking"
+     * cue: a slow 1.5B load+generation used to look exactly like
+     * death for minutes, wake engine stopped the whole time.
+     */
+    private suspend fun askOfflineBrainTimed(
+        history: List<ChatMessage>,
+        userText: String,
+        hasKey: Boolean
+    ): String? {
+        val startedAt = System.currentTimeMillis()
+        val cueJob = serviceScope.launch {
+            delay(7_000L)
+            if (!isDestroyed &&
+                KaeniStateHolder.uiState.value.robotState == RobotState.THINKING
+            ) {
+                mainHandler.post {
+                    KaeniStateHolder.update {
+                        it.copy(statusLabel = "بيفكر، ثواني يا صاحبي…")
+                    }
+                }
+            }
+        }
+        return try {
+            val reply = kotlinx.coroutines.withTimeoutOrNull(50_000L) {
+                askOfflineBrain(history, userText, hasKey)
+            }
+            KaeniDiagnostics.log(
+                "offline_brain_done",
+                "ms=${System.currentTimeMillis() - startedAt} ok=${reply != null}"
+            )
+            reply
+        } finally {
+            cueJob.cancel()
+        }
+    }
+
     private fun processUserUtterance(userText: String) {
         if (isDestroyed) return
         if (!settingsRepo.settings.value.serviceEnabledByUser) {
@@ -3552,7 +3648,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             normalizedNow == lastUtteranceNorm &&
             now - lastUtteranceAtMs < DUPLICATE_UTTERANCE_MS
         ) {
-            goToSleep(clearError = true)
+            KaeniDiagnostics.log("duplicate_utterance")
+            speak("أيوه يا صاحبي، سامعك. قول طلبك على مهلك.")
             return
         }
         lastUtteranceNorm = normalizedNow
@@ -3602,7 +3699,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
 
         val (batteryPercent, isCharging) = batteryState()
-        val local = LocalReplies.tryLocalReply(userText, batteryPercent, isCharging)
+        val local = try {
+            LocalReplies.tryLocalReply(userText, batteryPercent, isCharging)
+        } catch (e: Exception) {
+            KaeniDiagnostics.logError("local_reply_failed", e)
+            null
+        }
         if (local != null) {
             KaeniStateHolder.update {
                 it.copy(
@@ -3620,7 +3722,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
 
         HabitStore.recordQuestion(userText, now)
-        val readyReply = HabitStore.readyReply(userText, now)
+        val readyReply = try {
+            HabitStore.readyReply(userText, now)
+        } catch (e: Exception) {
+            KaeniDiagnostics.logError("habit_reply_failed", e)
+            null
+        }
         if (readyReply != null) {
             KaeniStateHolder.update {
                 it.copy(lastReplyText = readyReply, robotMood = RobotMood.WINKING)
@@ -3656,7 +3763,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             var mood: RobotMood? = null
 
             if (route == NoKeyRouting.Route.OFFLINE_FIRST) {
-                reply = askOfflineBrain(historySnapshot, userText, hasKey)
+                reply = askOfflineBrainTimed(historySnapshot, userText, hasKey)
                 if (reply != null) mood = RobotMood.HAPPY
             }
             if (reply == null && hasKey) {
@@ -3676,7 +3783,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                         mood = result.mood
                     }
                     is AiResult.Error -> {
-                        reply = askOfflineBrain(historySnapshot, userText, hasKey)
+                        reply = askOfflineBrainTimed(historySnapshot, userText, hasKey)
                         if (reply == null) {
                             val message = if (
                                 result.userMessage.contains("429") ||
@@ -3754,7 +3861,24 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         phoneActionsEnabled: Boolean,
         allowFollowUp: Boolean
     ) {
-        val executableAction = if (phoneActionsEnabled) action else null
+        // The toggle gates external phone control (open apps, call,
+        // maps) only. Internal/async skills (weather, prayer,
+        // vision, memory, notes, reminders, focus, flashlight,
+        // volume, read screen) must never die silently behind it
+        // after Kaeni already promised them out loud.
+        val internalTypes = ASYNC_ACTION_TYPES + setOf(
+            "FLASHLIGHT", "VOLUME", "REMEMBER", "ADD_NOTE",
+            "ADD_REMINDER", "START_FOCUS", "STOP_FOCUS"
+        )
+        val executableAction = when {
+            action == null -> null
+            phoneActionsEnabled -> action
+            action.type in internalTypes -> action
+            else -> null
+        }
+        if (action != null && executableAction == null) {
+            KaeniDiagnostics.log("phone_action_blocked", action.type)
+        }
         // Async skills: speak the short acknowledgement, fetch, then speak the result.
         if (executableAction != null && executableAction.type in ASYNC_ACTION_TYPES) {
             speak(reply, afterSpeech = {
@@ -3827,6 +3951,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                     "VISION_DESCRIBE", "VISION_READ" -> {
                         val key = settings.apiKey.trim()
                         when {
+                            settings.provider != AiProvider.GEMINI ->
+                                "الكاميرا محتاجة مزوّد Gemini يا صاحبي، بدّل المزوّد من الإعدادات أو حط مفتاح Gemini."
                             key.isBlank() ->
                                 "محتاج مفتاح Gemini المجاني في الإعدادات عشان أشوف وأوصف يا صاحبي."
                             ContextCompat.checkSelfPermission(

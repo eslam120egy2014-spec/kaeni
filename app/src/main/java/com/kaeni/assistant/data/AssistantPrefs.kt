@@ -46,6 +46,7 @@ object AssistantPrefs {
     private const val KEY_AUTO_SEND_WHATSAPP = "auto_send_whatsapp"
     private const val KEY_OFFLINE_STT_PREFERRED = "offline_stt_preferred"
     private const val KEY_OFFLINE_BRAIN_CHOICE = "offline_brain_choice"
+    private const val KEY_DOWNLOADED_RECONCILED = "downloaded_models_reconciled_0124"
 
     private const val DEFAULT_LATITUDE = 30.0131
     private const val DEFAULT_LONGITUDE = 31.2089
@@ -321,6 +322,13 @@ object AssistantPrefs {
         get() = safeBoolean(KEY_OFFLINE_STT_PREFERRED, false)
         set(value) {
             prefs?.edit()?.putBoolean(KEY_OFFLINE_STT_PREFERRED, value)?.apply()
+        }
+
+    /** One-time 0.12.4 reconciliation of pre-auto-activation downloads. */
+    var downloadedModelsReconciled: Boolean
+        get() = safeBoolean(KEY_DOWNLOADED_RECONCILED, false)
+        set(value) {
+            prefs?.edit()?.putBoolean(KEY_DOWNLOADED_RECONCILED, value)?.commit()
         }
 
     /** Which offline brain answers daily talk: "small" (Qwen 0.5B) or "masry" (MasryGPT 1.5B). */

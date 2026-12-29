@@ -183,8 +183,24 @@ class MainActivity : ComponentActivity() {
                             canDrawOverlays = canDrawOverlays,
                             canUseFullScreenIntent = canUseFullScreenIntent,
                             onUpdateSettings = { transform ->
-                                settingsRepo.update(transform)
-                                if (uiState.isServiceRunning) {
+                                // A secret-encryption failure must not
+                                // crash Settings while typing a key.
+                                val before = settingsRepo.settings.value
+                                runCatching { settingsRepo.update(transform) }
+                                val after = settingsRepo.settings.value
+                                val wantsService = after.serviceEnabledByUser &&
+                                    (after.wakeWordEnabled || after.deskModeEnabled) &&
+                                    (!before.wakeWordEnabled || !before.deskModeEnabled ||
+                                        after.wakeWordEnabled != before.wakeWordEnabled ||
+                                        after.deskModeEnabled != before.deskModeEnabled)
+                                if (wantsService && !uiState.isServiceRunning &&
+                                    hasMicPermission
+                                ) {
+                                    KaeniService.sendAction(
+                                        this@MainActivity,
+                                        KaeniService.ACTION_START
+                                    )
+                                } else if (uiState.isServiceRunning) {
                                     KaeniService.sendAction(
                                         this@MainActivity,
                                         KaeniService.ACTION_SYNC_SETTINGS

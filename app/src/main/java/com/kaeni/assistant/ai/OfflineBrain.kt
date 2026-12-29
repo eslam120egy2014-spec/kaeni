@@ -437,6 +437,13 @@ object OfflineBrain {
         // racing Masry ask cannot load alongside.
         return NoKeyRouting.engineGate.withLock {
             MasryBrain.closeAndWait()
+            // A previous native generation may still be finishing
+            // after its caller timed out: wait briefly for it
+            // instead of failing this ask instantly (zombie guard).
+            val previous = synchronized(stateLock) { generationJob }
+            if (previous?.isActive == true) {
+                withTimeoutOrNull(10_000L) { previous.join() }
+            }
             val deferred = synchronized(stateLock) {
                 if (generationJob?.isActive == true) {
                     // A previous generation is still running in

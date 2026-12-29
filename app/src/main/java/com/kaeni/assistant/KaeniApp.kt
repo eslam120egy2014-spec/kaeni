@@ -12,7 +12,15 @@ import com.kaeni.assistant.data.HabitStore
 import com.kaeni.assistant.data.NotificationInbox
 import com.kaeni.assistant.data.QuickNotesStore
 import com.kaeni.assistant.data.ReminderStore
+import com.kaeni.assistant.data.SettingsRepository
 import com.kaeni.assistant.data.WeatherPrayer
+import com.kaeni.assistant.ai.MasryBrain
+import com.kaeni.assistant.ai.OfflineBrain
+import com.kaeni.assistant.model.VoiceEngine
+import com.kaeni.assistant.speech.OfflineStt
+import com.kaeni.assistant.util.KaeniDiagnostics
+import com.kaeni.assistant.voice.OfflineEgyptianVoice
+import java.io.File
 
 class KaeniApp : Application() {
 
@@ -34,6 +42,48 @@ class KaeniApp : Application() {
         runCatching { WeatherPrayer.init(this) }
         // Internal reminders survive reboot/update: re-arm them.
         runCatching { ReminderStore.rescheduleAll() }
+        runCatching { KaeniDiagnostics.init(this) }
+        runCatching { reconcileDownloadedModels() }
+    }
+
+    /**
+     * 0.12.4 one-time reconciliation: downloads made before
+     * auto-activation existed left stale OFF flags behind, so a
+     * fully downloaded voice/brain/hearing/wake setup could sit
+     * unused while Kaeni stayed silent. A valid model file on disk
+     * now activates itself once; explicit choices after that stick.
+     * Downloads and settings are preserved, nothing is deleted.
+     */
+    private fun reconcileDownloadedModels() {
+        AssistantPrefs.init(this)
+        if (AssistantPrefs.downloadedModelsReconciled) return
+        val repo = SettingsRepository.getInstance(this)
+        val voiceDownloaded = OfflineEgyptianVoice.isDownloaded(this)
+        val masryDownloaded = MasryBrain.isDownloaded(this)
+        val smallDownloaded = OfflineBrain.isDownloaded(this)
+        val hearingDownloaded = OfflineStt.isDownloaded(this)
+        val wakeTemplates = listOf(
+            "kaeni_wake_templates.bin", "kaeni_wake_custom_templates.bin"
+        ).any { name -> File(filesDir, name).let { it.exists() && it.length() > 0 } }
+        repo.update { s ->
+            s.copy(
+                voiceEngine = if (voiceDownloaded && s.voiceEngine == VoiceEngine.DEVICE) {
+                    VoiceEngine.OFFLINE_MALE
+                } else s.voiceEngine,
+                wakeWordEnabled = s.wakeWordEnabled || wakeTemplates
+            )
+        }
+        if (masryDownloaded || smallDownloaded) {
+            AssistantPrefs.offlineBrainEnabled = true
+            if (masryDownloaded) AssistantPrefs.offlineBrainChoice = "masry"
+        }
+        if (hearingDownloaded) AssistantPrefs.offlineSttPreferred = true
+        AssistantPrefs.downloadedModelsReconciled = true
+        KaeniDiagnostics.log(
+            "reconcile",
+            "voice=$voiceDownloaded masry=$masryDownloaded small=$smallDownloaded " +
+                "hearing=$hearingDownloaded wakeTemplates=$wakeTemplates"
+        )
     }
 
     private fun createNotificationChannel() {

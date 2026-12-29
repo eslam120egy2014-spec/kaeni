@@ -229,6 +229,34 @@ fun KaeniScreen(
                     )
                 }
 
+                if (settings.showCaptions &&
+                    (uiState.lastReplyText.isNotBlank() ||
+                        uiState.partialTranscript.isNotBlank() ||
+                        uiState.errorMessage.isNotBlank())
+                ) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = uiState.errorMessage.ifBlank {
+                            uiState.partialTranscript.ifBlank { uiState.lastReplyText }
+                        },
+                        color = TextPrimary.copy(alpha = 0.82f),
+                        fontSize = 16.sp,
+                        lineHeight = 23.sp,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                }
+                if (uiState.statusLabel.isNotBlank() &&
+                    uiState.robotState != RobotState.SLEEPING
+                ) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = uiState.statusLabel,
+                        color = accentColor.copy(alpha = 0.65f),
+                        fontSize = 13.sp
+                    )
+                }
+
                 Spacer(modifier = Modifier.weight(1f))
             }
 

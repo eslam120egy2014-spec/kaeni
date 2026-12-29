@@ -1,5 +1,6 @@
 package com.kaeni.assistant
 
+import com.kaeni.assistant.ai.NoKeyRouting
 import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.model.AiProvider
 import com.kaeni.assistant.speech.OfflineStt
@@ -185,5 +186,34 @@ class KaeniRobustnessTests {
         } catch (expected: IOException) {
             // expected
         }
+    }
+
+    @Test
+    fun noKeyDownloadedBrainAnswersDespiteStaleToggles() {
+        // Downloaded before auto-activation: toggle off + choice
+        // small must not silence the downloaded Egyptian brain.
+        assertEquals(
+            NoKeyRouting.Route.OFFLINE_FIRST,
+            NoKeyRouting.route(
+                hasKey = false, offlineEnabledToggle = false,
+                masryDownloaded = true, smallDownloaded = true,
+                hardQuestion = true
+            )
+        )
+        assertEquals(
+            listOf(NoKeyRouting.Brain.MASRY, NoKeyRouting.Brain.SMALL),
+            NoKeyRouting.brainOrder(
+                hasKey = false, choice = "small",
+                masryDownloaded = true, smallDownloaded = true
+            )
+        )
+        assertEquals(
+            NoKeyRouting.Route.LOCAL_ONLY,
+            NoKeyRouting.route(
+                hasKey = false, offlineEnabledToggle = true,
+                masryDownloaded = false, smallDownloaded = false,
+                hardQuestion = false
+            )
+        )
     }
 }

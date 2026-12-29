@@ -71,6 +71,9 @@ import com.kaeni.assistant.voice.OfflineEgyptianVoice
 import com.kaeni.assistant.service.KaeniAccessibilityService
 import com.kaeni.assistant.service.KaeniService
 import com.kaeni.assistant.speech.OfflineStt
+import com.kaeni.assistant.util.KaeniDiagnostics
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.core.content.ContextCompat
 import android.content.pm.PackageManager
 import java.text.SimpleDateFormat
@@ -100,6 +103,7 @@ fun AssistantSettingsCards(
     settings: KaeniSettings
 ) {
     NoKeyStatusCard(accentColor, settings)
+    DiagnosticsCard(accentColor, uiState, settings)
     SmartCompanionCard(accentColor, uiState)
     QuickNotesCard(accentColor)
     MorningGreetingCard(accentColor)
@@ -168,6 +172,73 @@ private fun NoKeyStatusCard(accentColor: Color, settings: KaeniSettings) {
                 "«ملخص يومي»، «الجو إيه»، «شغل الكشاف».",
             color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
         )
+    }
+}
+
+@Composable
+private fun DiagnosticsCard(
+    accentColor: Color,
+    uiState: KaeniUiState,
+    settings: KaeniSettings
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var result by remember { mutableStateOf("") }
+    var copied by remember { mutableStateOf(false) }
+    AssistantCard(title = "افحص كائني") {
+        Text(
+            text = "فحص سريع على الموبايل نفسه: الميكروفون والخدمة والنماذج والصوت. " +
+                "وسجل أخطاء محلي يقول آخر حاجة حصلت، من غير ما أي بيانات تطلع بره.",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        Button(
+            onClick = {
+                KaeniDiagnostics.init(context)
+                val mic = ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                fun line(ok: Boolean, yes: String, no: String) =
+                    if (ok) "✓ $yes" else "✗ $no"
+                result = listOf(
+                    line(mic, "إذن الميكروفون موجود", "إذن الميكروفون مش موجود"),
+                    line(uiState.isServiceRunning, "الخدمة شغالة", "الخدمة مش شغالة دلوقتي"),
+                    line(settings.serviceEnabledByUser, "كائني مفعّل بقرارك", "كائني موقوف بقرارك من الإعدادات"),
+                    line(MasryBrain.isDownloaded(context), "المخ المصري محمّل", "المخ المصري مش محمّل"),
+                    line(OfflineBrain.isDownloaded(context), "المخ الصغير محمّل", "المخ الصغير مش محمّل"),
+                    line(OfflineStt.isDownloaded(context), "السماع الأوفلاين محمّل", "السماع الأوفلاين مش محمّل"),
+                    line(OfflineEgyptianVoice.isDownloaded(context), "الصوت المصري محمّل", "الصوت المصري مش محمّل"),
+                    "الصوت الحالي: " + when (settings.voiceEngine) {
+                        VoiceEngine.DEVICE -> "صوت الجهاز"
+                        VoiceEngine.OFFLINE_MALE -> "المصري الأوفلاين (راجل)"
+                        VoiceEngine.OFFLINE_FEMALE -> "المصري الأوفلاين (ست)"
+                    },
+                    "الصحيان بالاسم: " + if (settings.wakeWordEnabled) "مفعّل" else "مقفول",
+                    "عينات صوتك المسجلة: ${uiState.wakeTemplateCount}"
+                ).joinToString("\n")
+                KaeniDiagnostics.log("diagnostics_run")
+                KaeniService.sendAction(context, KaeniService.ACTION_TEST_NO_KEY)
+            },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = accentColor, contentColor = SurfaceDark
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) { Text(text = "افحص كائني وجرّب صوته", fontSize = 13.sp) }
+        if (result.isNotBlank()) {
+            Text(text = result, color = TextPrimary, fontSize = 13.sp, lineHeight = 20.sp)
+        }
+        OutlinedButton(
+            onClick = {
+                KaeniDiagnostics.init(context)
+                clipboard.setText(AnnotatedString(KaeniDiagnostics.readTail()))
+                copied = true
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = if (copied) "اتنسخ سجل الأخطاء ✓" else "انسخ آخر أخطاء",
+                color = accentColor, fontSize = 13.sp
+            )
+        }
     }
 }
 

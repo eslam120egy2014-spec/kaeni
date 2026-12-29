@@ -106,8 +106,8 @@ object MasryBrain {
     private const val CONTEXT_TOKENS = 1024
     private const val MAX_PREDICT_TOKENS = 110
     private const val THREADS = 4
-    private const val LOAD_TIMEOUT_MS = 60_000L
-    private const val GENERATION_TIMEOUT_MS = 90_000L
+    private const val LOAD_TIMEOUT_MS = 35_000L
+    private const val GENERATION_TIMEOUT_MS = 40_000L
 
     /** Grace for native code to honour a stop before we give up on it. */
     private const val STOP_GRACE_MS = 15_000L
@@ -413,7 +413,13 @@ object MasryBrain {
         }
     }
 
+    /** A fresh verified model must clear a latched broken engine. */
+    fun resetBrokenEngine() {
+        synchronized(stateLock) { engineBroken = false }
+    }
+
     private fun acceptPart(context: Context, part: File) {
+        resetBrokenEngine()
         close()
         val target = modelFile(context)
         if (target.exists()) target.delete()
