@@ -1,4 +1,5 @@
 package com.kaeni.assistant.voice
+import com.kaeni.assistant.data.ModelVault
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
@@ -31,7 +32,9 @@ import kotlin.math.min
  * from Settings («حمّل الصوت المصري الأوفلاين»); it is stored in the app's
  * private files and verified by size + SHA-256. Before the download, or
  * if anything fails, Kaeni speaks with the device voice only. There is
- * no Microsoft/Edge voice and no cloud TTS in this app anymore.
+ * no Microsoft/Edge voice in this app, ever; Gemini TTS on the
+ * user's free key is the default voice since 0.14.4 and this
+ * model is its offline fallback.
  *
  * Text -> phonemes on the phone: a bundled lexicon
  * (assets/kaeni_lexicon.tsv, ~1.9k common Egyptian words phonemized with
@@ -41,6 +44,15 @@ import kotlin.math.min
  * stack cannot ship in the APK, so unknown-word pronunciation here is an
  * approximation and can be less accurate than the reference pipeline.
  * See README for the licence note.
+ *
+ * Ceiling, honestly: this is a 27 MB model with a 1.9k-word lexicon
+ * and no emphatic consonants (ص/ض/ط/ظ collapse to س/د/ت/ز) in its
+ * symbol inventory. The front-end fixes below (normalization,
+ * clitics, numbers/clock/percent, clause chunking, pauses, calmer
+ * speed) remove the *broken* Egyptian; they cannot make tiny-voca
+ * sound like a studio voice. That step is Gemini TTS on the user's
+ * own free key (voice/GeminiTts.kt, default since 0.14.4); this
+ * model speaks when there is no key/network or Gemini fails.
  */
 object OfflineEgyptianVoice {
 
@@ -77,7 +89,7 @@ object OfflineEgyptianVoice {
     )
     private val LONG_VOWELS = setOf("aː", "iː", "uː", "eː", "oː", "ɑː")
 
-    private data class Phone(val symbol: String, val stress: Int = 0)
+    internal data class Phone(val symbol: String, val stress: Int = 0)
 
     @Volatile
     private var lexicon: Map<String, List<Phone>>? = null
@@ -127,6 +139,24 @@ object OfflineEgyptianVoice {
      * never resurrected.
      */
     suspend fun download(
+        context: Context,
+        onProgress: (Float) -> Unit
+    ): Result<Unit> = try {
+        ModelVault.withSingleDownload {
+            // External vault first: a reinstall restores locally,
+            // zero network, instead of re-downloading.
+            ModelVault.importOne(context, ModelVault.spec("voice"))
+            val result = downloadInternal(context, onProgress)
+            if (result.isSuccess) {
+                ModelVault.exportOne(context, ModelVault.spec("voice"))
+            }
+            result
+        }
+    } catch (e: IllegalStateException) {
+        Result.failure(e)
+    }
+
+    private suspend fun downloadInternal(
         context: Context,
         onProgress: (Float) -> Unit
     ): Result<Unit> {
@@ -226,6 +256,14 @@ object OfflineEgyptianVoice {
             if (code != HttpURLConnection.HTTP_OK && !append) {
                 return Result.failure(
                     IllegalStateException("التحميل اترفض ($code)")
+                )
+            }
+            if (ModelVault.rangeDecision(existing, code) ==
+                ModelVault.RangeDecision.KEEP_PART_AND_FAIL
+            ) {
+                throw IllegalStateException(
+                    "السيرفر ما كملش من مكان ما وقفنا، فحفظت اللي نزل " +
+                        "وما بدأتش من الصفر. دوس تحميل تاني."
                 )
             }
             if (!append) existing = 0L
@@ -409,16 +447,129 @@ object OfflineEgyptianVoice {
 
     const val ENVELOPE_FRAME_MS = 40 // 25 Hz smooth UI envelope
 
-    /** Split reply text into short sentences for streaming sentence-by-sentence playback. */
-    fun splitSentences(text: String): List<String> {
-        val clean = text
+    /**
+     * MSA words a brain reply still slips in, swapped to the
+     * Egyptian word a Cairene would actually say. TTS-only: the
+     * caption keeps the original text. Whole-word swaps only.
+     */
+    private val MSA_TO_EGYPTIAN = mapOf(
+        "الآن" to "دلوقتي", "اليوم" to "النهاردة", "غداً" to "بكرة",
+        "غدا" to "بكرة", "أريد" to "عايز", "أرغب" to "عايز",
+        "جداً" to "أوي", "جدا" to "أوي", "أيضاً" to "كمان",
+        "أيضا" to "كمان", "لأن" to "عشان", "لكن" to "بس",
+        "ليس" to "مش", "ليست" to "مش", "هذا" to "ده", "هذه" to "دي",
+        "ذلك" to "ده", "تلك" to "دي", "عندما" to "لما",
+        "كيف" to "إزاي", "أين" to "فين", "متى" to "إمتى",
+        "ماذا" to "إيه", "لماذا" to "ليه",
+        "لقد" to "", "يجب" to "لازم", "يمكنك" to "تقدر",
+        "يمكنني" to "أقدر", "حسناً" to "تمام", "حسنا" to "تمام",
+        "شكراً" to "شكرا", "من فضلك" to "لو سمحت"
+    )
+
+    /**
+     * Text normalization before phonemizing (pure, unit-tested):
+     * markdown/emoji/quotes out, parentheses and dashes become
+     * comma pauses, MSA function words become Egyptian, repeated
+     * punctuation collapses. Digits, decimals (5.5), clock times
+     * (5:30) and percents survive for [wordPhones] to speak.
+     */
+    /** Emoji out by code point; surrogate-range regexes failed. */
+    private fun stripEmojiForSpeech(input: String): String {
+        val out = StringBuilder(input.length)
+        var i = 0
+        while (i < input.length) {
+            val cp = Character.codePointAt(input, i)
+            val isEmoji = cp in 0x1F000..0x1FAFF ||
+                cp in 0x2600..0x27BF || cp == 0xFE0F || cp == 0x200D
+            if (isEmoji) out.append(' ') else out.appendCodePoint(cp)
+            i += Character.charCount(cp)
+        }
+        return out.toString()
+    }
+
+    internal fun normalizeForSpeech(text: String): String {
+        var clean = text
+            .replace(Regex("\\[\\[.*?\\]\\]", RegexOption.DOT_MATCHES_ALL), " ")
+            .replace(Regex("https?://\\S+"), " ")
             .replace(Regex("[*_#`~>|\\\\]"), " ")
+            .let { stripEmojiForSpeech(it) }
+            .replace(Regex("[«»\"“”]"), " ")
+            .replace(Regex("[()\\[\\]{}]"), "، ")
+            .replace(Regex("\\s[-–—]\\s"), "، ")
+            .replace("ـ", "")
+            .replace(Regex("([.!؟?])\\1+"), "$1")
             .replace(Regex("\\s+"), " ")
             .trim()
+        if (clean.isEmpty()) return ""
+        // Whole-word MSA -> Egyptian, punctuation stays attached.
+        clean = clean.split(" ").joinToString(" ") { token ->
+            val core = token.trim('،', ',', '.', '؟', '?', '!', ':', '؛', ';')
+            val swapped = MSA_TO_EGYPTIAN[core]
+            if (swapped == null) {
+                token
+            } else if (swapped.isEmpty()) {
+                token.removePrefix(core).trim()
+            } else {
+                token.replaceFirst(core, swapped)
+            }
+        }
+        return clean.replace(Regex("\\s+"), " ").trim()
+    }
+
+    /**
+     * Speed actually fed to the model (pure, unit-tested).
+     * tiny-voca at a raw 1.0 rushes and smears consonant clusters
+     * («مصري مكسر»); a 6% calmer mapping at the same slider value
+     * is the single cheapest intelligibility win. The slider range
+     * itself is unchanged for the device voice.
+     */
+    internal fun effectiveSpeed(speechRate: Float): Float =
+        (speechRate.coerceIn(0.7f, 1.4f) * 0.94f).coerceIn(0.65f, 1.35f)
+
+    /**
+     * Split reply text into short speakable chunks for streaming
+     * playback. Sentences first; a long sentence is cut at clause
+     * commas/semicolons/colons (kept, so the model pauses), then
+     * at a «و» boundary. No word is ever dropped, and decimals /
+     * clock times are never split.
+     */
+    fun splitSentences(text: String): List<String> {
+        val clean = normalizeForSpeech(text)
         if (clean.isEmpty()) return emptyList()
-        return clean.split(Regex("(?<=[.!؟?…])\\s+"))
+        val sentences = clean.split(Regex("(?<=[.!؟?…])\\s+"))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+        return sentences.flatMap { clauseChunks(it) }
+    }
+
+    /** One sentence -> clauses of at most ~110 chars (pure). */
+    internal fun clauseChunks(sentence: String): List<String> {
+        if (sentence.length <= 110) return listOf(sentence)
+        val clauses = sentence.split(Regex("(?<=[،؛;:])\\s+"))
+            .map { it.trim() }.filter { it.isNotEmpty() }
+        val out = ArrayList<String>()
+        for (clause in clauses) {
+            if (clause.length <= 110) {
+                out += clause
+                continue
+            }
+            // Still long: cut near the middle at a word boundary,
+            // preferring a conjunction so intonation can reset.
+            var rest = clause
+            while (rest.length > 110) {
+                val window = rest.substring(0, 110)
+                val conj = window.lastIndexOf(" و")
+                val cut = when {
+                    conj > 40 -> conj + 1
+                    window.lastIndexOf(' ') > 40 -> window.lastIndexOf(' ')
+                    else -> 110
+                }
+                out += rest.substring(0, cut).trim().trimEnd('،', ',') + "،"
+                rest = rest.substring(cut).trim()
+            }
+            if (rest.isNotEmpty()) out += rest
+        }
+        return out.filter { it.isNotEmpty() }
     }
 
     /**
@@ -440,7 +591,7 @@ object OfflineEgyptianVoice {
             synchronized(lock) {
                 val env = OrtEnvironment.getEnvironment()
                 val sess = session(context)
-                val speed = speechRate.coerceIn(0.7f, 1.4f)
+                val speed = effectiveSpeed(speechRate)
                 val waves = ArrayList<FloatArray>()
                 for ((tokens, stress) in chunks) {
                     val inputs = HashMap<String, OnnxTensor>()
@@ -526,8 +677,16 @@ object OfflineEgyptianVoice {
         return FloatArray(count) { (raw[it] / maxRms).coerceIn(0f, 1f) }
     }
 
-    private fun concatNormalized(waves: List<FloatArray>): FloatArray {
-        var total = 0
+    /** Silence inserted between synthesized chunks (ms). */
+    internal const val CHUNK_PAUSE_MS = 150
+
+    internal fun concatNormalized(waves: List<FloatArray>): FloatArray {
+        // Real pauses between chunks: waves used to be glued
+        // sample-to-sample, so clause boundaries vanished and the
+        // reply sounded rushed and broken.
+        val pauseSamples =
+            if (waves.size > 1) SAMPLE_RATE * CHUNK_PAUSE_MS / 1000 else 0
+        var total = pauseSamples * (waves.size - 1).coerceAtLeast(0)
         var peak = 0f
         for (w in waves) {
             total += w.size
@@ -538,7 +697,8 @@ object OfflineEgyptianVoice {
         val gain = if (peak > 0.02f) min(4f, 0.92f / peak) else 1f
         val out = FloatArray(total)
         var pos = 0
-        for (w in waves) {
+        for ((index, w) in waves.withIndex()) {
+            if (index > 0) pos += pauseSamples
             for (s in w) out[pos++] = (s * gain).coerceIn(-1f, 1f)
         }
         return out
@@ -595,8 +755,21 @@ object OfflineEgyptianVoice {
         }
     }
 
-    /** IPA string with ˈ/ˌ stress and ː length -> phones (geminate = doubled). */
-    private fun parseIpa(ipa: String): List<Phone> {
+    /**
+     * IPA string with ˈ/ˌ stress and ː length -> phones.
+     * Multi-char inventory symbols (tʃ, dʒ, diphthongs, əl, n̩,
+     * r-coloured vowels) are matched FIRST: the old char-by-char
+     * parse split «متشكر» mitʃˈakkir into t+ʃ, a cluster the model
+     * never saw in training. Stress stays pending across onset
+     * consonants and lands on the next vowel instead of being
+     * dropped. Geminate (long) consonants double.
+     */
+    internal fun parseIpa(ipa: String): List<Phone> {
+        val multi = listOf(
+            "ɑːɹ", "ɔːɹ", "oːɹ", "aɪɚ", "aɪə",
+            "tʃ", "dʒ", "eɪ", "aɪ", "ɔɪ", "oʊ", "aʊ", "iə",
+            "ɪɹ", "ɛɹ", "ʊɹ", "əl", "n̩"
+        )
         val out = ArrayList<Phone>()
         var pendingStress = 0
         var i = 0
@@ -607,15 +780,30 @@ object OfflineEgyptianVoice {
                 ch == 'ˌ' -> { pendingStress = 2; i++ }
                 ch == ' ' -> i++
                 else -> {
+                    val matched = multi.firstOrNull {
+                        ipa.startsWith(it, i)
+                    }
+                    if (matched != null) {
+                        out.add(Phone(matched, pendingStress))
+                        pendingStress = 0
+                        i += matched.length
+                        continue
+                    }
                     val long = i + 1 < ipa.length && ipa[i + 1] == 'ː'
                     val symbol = ch.toString()
                     if (symbol in VOWELS || symbol == "ɑ") {
-                        out.add(Phone(if (long) "${symbol}ː" else symbol, pendingStress))
+                        out.add(
+                            Phone(
+                                if (long) "${symbol}ː" else symbol,
+                                pendingStress
+                            )
+                        )
                         pendingStress = 0
                     } else if (symbol in SYMBOL_TO_ID) {
                         out.add(Phone(symbol))
                         if (long) out.add(Phone(symbol))
-                        pendingStress = 0
+                        // Stress is NOT reset here: ˈ before an onset
+                        // consonant belongs to the following vowel.
                     }
                     i += if (long) 2 else 1
                 }
@@ -623,6 +811,10 @@ object OfflineEgyptianVoice {
         }
         return out
     }
+
+    /** Symbols+stress of [parseIpa], for golden tests. */
+    internal fun parseIpaSymbols(ipa: String): List<Pair<String, Int>> =
+        parseIpa(ipa).map { it.symbol to it.stress }
 
     private data class Chunk(val tokens: LongArray, val stress: LongArray)
 
@@ -641,10 +833,7 @@ object OfflineEgyptianVoice {
 
     private fun phonemize(context: Context, text: String): List<Chunk> {
         val lex = loadLexicon(context)
-        val clean = text
-            .replace(Regex("[*_#`~>|\\\\]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        val clean = normalizeForSpeech(text)
         if (clean.isEmpty()) return emptyList()
 
         // Sentence-ish chunks, each safely below the model's 512 tokens.
@@ -681,7 +870,23 @@ object OfflineEgyptianVoice {
                     .dropWhile { it.symbol == "<sp>" }
                     .dropLastWhile { it.symbol == "<sp>" }
                 if (slice.any { it.symbol in VOWELS }) {
-                    val all = listOf(Phone("<bos>")) + slice + Phone(".") + Phone("<eos>")
+                    // Terminal punctuation is prosody: a question
+                    // must stay a question. The old code appended
+                    // "." after EVERY slice, flattening ؟/! into a
+                    // statement and ending mid-sentence cuts with
+                    // falling intonation. Only a bare slice gets a
+                    // terminator; a cut slice gets a comma.
+                    val lastSymbol = slice.lastOrNull()?.symbol
+                    val terminator = when {
+                        lastSymbol in setOf(".", "?", "!", "…") -> null
+                        end < phones.size -> ","
+                        lastSymbol == "," || lastSymbol == ";" ||
+                            lastSymbol == ":" -> null
+                        else -> "."
+                    }
+                    val all = listOf(Phone("<bos>")) + slice +
+                        listOfNotNull(terminator?.let { Phone(it) }) +
+                        Phone("<eos>")
                     chunks.add(
                         Chunk(
                             LongArray(all.size) {
@@ -719,62 +924,226 @@ object OfflineEgyptianVoice {
         return word to punct
     }
 
-    private fun wordPhones(word: String, lex: Map<String, List<Phone>>): List<Phone> {
+    /**
+     * Common Egyptian reply words missing from the 1.9k lexicon
+     * (checked against the asset), phonemized by hand in the same
+     * IPA style. Without these, everyday words fell to the rule
+     * fallback and came out broken (ليل -> liːl instead of leːl).
+     */
+    private val SUPPLEMENTAL_LEXICON: Map<String, String> = mapOf(
+        "ليل" to "lˈeːl", "موت" to "mˈoːt", "طريق" to "tarˈiːʔ",
+        "زحمة" to "zˈaħma", "زحمه" to "zˈaħma", "سكة" to "sˈikka",
+        "سكه" to "sˈikka", "ضل" to "dˈill", "نستنى" to "nistˈanna",
+        "وصلت" to "wisˈilt", "علاج" to "ʕilˈaːɡ",
+        "اجتماعات" to "ʔiɡtimɑʕˈaːt", "مهلك" to "mˈahlak",
+        "وسهلا" to "wisˈahla", "إزيك" to "ʔizzˈajjak",
+        "ازيك" to "ʔizzˈajjak", "أخبارك" to "ʔaxbˈaːrak",
+        "اخبارك" to "ʔaxbˈaːrak", "خطيبتي" to "xatibtˈi",
+        "مراتي" to "mirˈaːti", "جوزي" to "ɡˈoːzi",
+        "أخويا" to "ʔaxˈuːja", "اخويا" to "ʔaxˈuːja",
+        "أختي" to "ʔˈuxti", "اختي" to "ʔˈuxti", "أمي" to "ʔˈummi",
+        "امي" to "ʔˈummi", "أبويا" to "ʔabˈuːja",
+        "ابويا" to "ʔabˈuːja", "صاحبتي" to "saħibtˈi",
+        "مديري" to "mudˈiːri", "زميلي" to "zimˈiːli",
+        "العملاء" to "ʔilʕumalˈaːʔ", "البترول" to "ʔilbitrˈoːl",
+        "جلسة" to "ɡˈalsa", "جلسه" to "ɡˈalsa",
+        "تمرين" to "tamrˈiːn", "ألم" to "ʔˈalam",
+        "ركبة" to "rˈukba", "ركبه" to "rˈukba",
+        "صداع" to "sudˈaːʕ", "مرهق" to "mˈurhaʔ",
+        "بردان" to "bardˈaːn", "حران" to "ħarrˈaːn",
+        "متوتر" to "mitwˈattir", "مضغوط" to "madɣˈuːt",
+        "فوقاني" to "foʔˈaːni", "تحتاني" to "taħtˈaːni",
+        "هفكرك" to "hafakkˈarak", "متنساش" to "matinsˈaːʃ",
+        "أساعدك" to "ʔasˈaːʕdak", "اساعدك" to "ʔasˈaːʕdak",
+        "نبدأ" to "nˈibdaʔ", "نبدا" to "nˈibdaʔ",
+        "بإيه" to "biʔˈeːh", "بايه" to "biʔˈeːh",
+        "وخليك" to "wixallˈiːk", "خليك" to "xallˈiːk",
+        "عشانك" to "ʕaʃˈaːnak", "علشانك" to "ʕalaʃˈaːnak",
+        "دلوقت" to "dilwˈaʔt", "حالاً" to "ħˈaːlan",
+        "مبسوط" to "mabsˈuːt", "زعلان" to "zaʕlˈaːn",
+        "قلقان" to "ʔalʔˈaːn", "نعسان" to "naʕsˈaːn",
+        "جعان" to "ɡaʕˈaːn", "عطشان" to "ʕɑtʃˈɑːn",
+        "تعبان" to "taʕbˈaːn", "مشغول" to "maʃɣˈuːl",
+        "جاهز" to "ɡˈaːhiz", "متأخر" to "mitʔˈaxxar",
+        "متاخر" to "mitʔˈaxxar"
+    )
+
+    /**
+     * Lexicon lookup tolerant of the spelling variants Egyptian
+     * text actually arrives in: ة/ه, ى/ي, أ/إ/آ/ا. The asset keys
+     * mix these (245 words end in ة, 93 in ه), so an exact-only
+     * lookup missed the same word spelled the other way.
+     */
+    internal fun lexLookup(
+        word: String,
+        lex: Map<String, List<Phone>>
+    ): List<Phone>? {
+        val bare = stripDiacritics(word)
+        lex[bare]?.let { return it }
+        lex[word]?.let { return it }
+        SUPPLEMENTAL_LEXICON[bare]?.let { return parseIpa(it) }
+        val variants = LinkedHashSet<String>()
+        fun addVariant(v: String) {
+            if (v != bare && v.isNotEmpty()) variants += v
+        }
+        if (bare.endsWith("ة")) addVariant(bare.dropLast(1) + "ه")
+        if (bare.endsWith("ه")) addVariant(bare.dropLast(1) + "ة")
+        if (bare.endsWith("ى")) addVariant(bare.dropLast(1) + "ي")
+        if (bare.endsWith("ي")) addVariant(bare.dropLast(1) + "ى")
+        addVariant(
+            bare.replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا')
+        )
+        if (bare.startsWith("ا")) {
+            addVariant("أ" + bare.drop(1))
+            addVariant("إ" + bare.drop(1))
+        }
+        for (variant in variants) {
+            lex[variant]?.let { return it }
+            SUPPLEMENTAL_LEXICON[variant]?.let { return parseIpa(it) }
+        }
+        return null
+    }
+
+    /**
+     * Clock words the Egyptian way (pure, unit-tested):
+     * 5:00 خمسة، 5:15 خمسة وربع، 5:30 خمسة ونص،
+     * 5:45 ستة إلا ربع، 5:10 خمسة وعشرة.
+     */
+    internal fun clockWords(hour: Int, minute: Int): List<String> {
+        val h = ((hour - 1) % 12 + 12) % 12 + 1
+        val hourWords = numberWords(h.toLong())
+        return when (minute) {
+            0 -> hourWords
+            15 -> hourWords + "وربع"
+            30 -> hourWords + "ونص"
+            45 -> numberWords((h % 12 + 1).toLong()) + listOf("إلا", "ربع")
+            else -> hourWords + "و" + numberWords(minute.toLong())
+        }
+    }
+
+    private fun wordsToPhones(
+        words: List<String>,
+        lex: Map<String, List<Phone>>
+    ): List<Phone> = words.flatMap { word ->
+        word.split(' ').flatMap { part ->
+            lexLookup(part, lex) ?: rulePhones(part)
+        }
+    }
+
+    internal fun wordPhones(word: String, lex: Map<String, List<Phone>>): List<Phone> {
         val w = word.trim()
         if (w.isEmpty()) return emptyList()
+        // Clock time «5:30» / «٥:٣٠»: previously fell through to the
+        // rule fallback, which ignores digits and colon, so the
+        // time was silently not spoken at all.
+        val clock = Regex("""^([0-9٠-٩]{1,2}):([0-9٠-٩]{2})$""")
+            .matchEntire(w)
+        if (clock != null) {
+            fun asciiDigits(t: String): Int = t.map {
+                if (it in '٠'..'٩') '0' + (it - '٠') else it
+            }.joinToString("").toInt()
+            val hour = asciiDigits(clock.groupValues[1])
+            val minute = asciiDigits(clock.groupValues[2])
+            if (hour in 0..23 && minute in 0..59) {
+                return wordsToPhones(clockWords(hour, minute), lex)
+            }
+        }
+        // Percent «50%» / «٪٥٠» / «50٪»: the sign used to be dropped.
+        val percent = Regex("""^(?:%|٪)?([0-9٠-٩]+(?:[.,٫][0-9٠-٩]+)?)(?:%|٪)$""")
+            .matchEntire(w)
+        if (percent != null && (w.contains('%') || w.contains('٪'))) {
+            return numberPhones(percent.groupValues[1], lex) +
+                wordsToPhones(listOf("في", "المية"), lex)
+        }
         if (w.all { it.isDigit() || it == '.' || it == ',' || it == '٫' || it == '٬' }) {
             return numberPhones(w, lex)
         }
         if (w.length > 1 && (w[0] == '-' || w[0] == '−') &&
             w.drop(1).all { it.isDigit() || it == '.' || it == ',' }
         ) {
-            val minus = lex["سالب"] ?: rulePhones("سالب")
+            val minus = lexLookup("سالب", lex) ?: rulePhones("سالب")
             return minus + numberPhones(w.drop(1), lex)
         }
+        // Mixed tokens: «1250جنيه», «8/1/2027», «واتساب2». Speak
+        // each run in its own script instead of dropping half.
+        if (w.any { it.isDigit() } &&
+            w.any { it.isLetter() || it == '/' || it == ':' || it == '-' }
+        ) {
+            val segments = Regex(
+                """[0-9٠-٩]+(?:[.,٫][0-9٠-٩]+)?|[^0-9٠-٩/:\\-]+"""
+            ).findAll(w).map { it.value }.toList()
+            if (segments.size > 1) {
+                val out = ArrayList<Phone>()
+                for (segment in segments) {
+                    val phones = wordPhones(segment, lex)
+                    if (phones.isNotEmpty()) {
+                        if (out.isNotEmpty()) out.add(Phone("<sp>"))
+                        out.addAll(phones)
+                    }
+                }
+                if (out.isNotEmpty()) return out
+            }
+        }
         if (w.any { it in 'a'..'z' || it in 'A'..'Z' }) {
-            return englishPhones(w.lowercase())
+            // Arabic+Latin glued: speak both halves.
+            val arabicPart = w.filter { it in '\u0600'..'\u06FF' }
+            val latinPhones = englishPhones(w.lowercase())
+            if (arabicPart.isNotEmpty()) {
+                return wordPhones(arabicPart, lex) + latinPhones
+            }
+            return latinPhones
         }
         val bare = stripDiacritics(w)
-        lex[bare]?.let { return it }
-        lex[w]?.let { return it }
+        lexLookup(bare, lex)?.let { return it }
 
-        // Prefix stripping: و/ف/ب/ل/ك + ال, then ال alone.
+        // Clitic + article: والبيت = w + il + beet. The old phones
+        // already contained the article vowel AND articlePhones
+        // added it again («wi-il-beet», a doubled i in every
+        // وال/بال/لال word).
         val prefixes = listOf(
-            "وال" to listOf("w", "i"), "فال" to listOf("f", "a"),
-            "بال" to listOf("b", "i"), "لال" to listOf("l", "i"),
+            "وال" to listOf("w"), "فال" to listOf("f", "a"),
+            "بال" to listOf("b"), "لال" to listOf("l"),
             "كال" to listOf("k", "a")
         )
         for ((prefix, phones) in prefixes) {
             if (bare.startsWith(prefix) && bare.length > prefix.length + 1) {
                 val stem = bare.removePrefix(prefix)
-                lex[stem]?.let {
-                    return phones.map { p -> Phone(p) } + articlePhones(stem, it) + it
+                lexLookup(stem, lex)?.let {
+                    return phones.map { p -> Phone(p) } +
+                        articlePhones(stem, it) + it
                 }
             }
         }
         if (bare.startsWith("ال") && bare.length > 3) {
             val stem = bare.removePrefix("ال")
-            lex[stem]?.let { return articlePhones(stem, it) + it }
+            lexLookup(stem, lex)?.let {
+                return articlePhones(stem, it) + it
+            }
         }
-        for ((prefix, phones) in listOf(
-            "و" to listOf("w", "i"), "ف" to listOf("f", "a"),
-            "ب" to listOf("b", "i"), "ل" to listOf("l", "i")
+        for ((prefix, phones, articlePhonesPrefix) in listOf(
+            Triple("و", listOf("w", "i"), listOf("w")),
+            Triple("ف", listOf("f", "a"), listOf("f", "a")),
+            Triple("ب", listOf("b", "i"), listOf("b")),
+            Triple("ل", listOf("l", "i"), listOf("l"))
         )) {
             if (bare.startsWith(prefix) && bare.length > 2) {
                 val stem = bare.removePrefix(prefix)
-                lex[stem]?.let { return phones.map { p -> Phone(p) } + it }
                 if (stem.startsWith("ال") && stem.length > 3) {
                     val inner = stem.removePrefix("ال")
-                    lex[inner]?.let {
-                        return phones.map { p -> Phone(p) } + articlePhones(inner, it) + it
+                    lexLookup(inner, lex)?.let {
+                        return articlePhonesPrefix.map { p -> Phone(p) } +
+                            articlePhones(inner, it) + it
                     }
+                }
+                lexLookup(stem, lex)?.let {
+                    return phones.map { p -> Phone(p) } + it
                 }
             }
         }
         // Future هـ prefix: هفتحلك = ها + افتح + لك (stem may need its ا).
         if (bare.startsWith("ه") && bare.length > 3) {
             for (candidate in listOf(bare.drop(1), "ا" + bare.drop(1))) {
-                val stemPhones = lex[candidate] ?: continue
+                val stemPhones = lexLookup(candidate, lex) ?: continue
                 val trimmed = if (stemPhones.size > 2 &&
                     stemPhones[0].symbol == "ʔ" && stemPhones[1].symbol in VOWELS
                 ) {
@@ -785,22 +1154,27 @@ object OfflineEgyptianVoice {
                 return listOf(Phone("h"), Phone("a")) + trimmed
             }
         }
-        // Suffix stripping against the lexicon.
+        // Suffix stripping against the lexicon, longest first so
+        // «كتبتها» strips تها, not ها leaving a phantom stem.
         val suffixes = listOf(
             "لها" to listOf("l", "a", "h", "a"), "لهم" to listOf("l", "u", "h", "u", "m"),
             "لنا" to listOf("l", "i", "n", "a"), "لكم" to listOf("l", "u", "k", "u", "m"),
+            "تها" to listOf("t", "a", "h", "a"), "تني" to listOf("t", "i", "n", "i"),
+            "ته" to listOf("t", "u"), "تي" to listOf("t", "i"),
             "ها" to listOf("h", "a"), "هم" to listOf("h", "u", "m"),
             "هن" to listOf("h", "u", "n"), "كم" to listOf("k", "u", "m"),
             "نا" to listOf("n", "a"), "ني" to listOf("n", "i"),
             "له" to listOf("l", "u"), "لك" to listOf("l", "a", "k"),
-            "تها" to listOf("t", "a", "h", "a"), "ته" to listOf("t", "u"),
+            "لي" to listOf("l", "i"),
             "كي" to listOf("k", "i"), "ك" to listOf("a", "k"),
             "ي" to listOf("i"), "ه" to listOf("u")
         )
         for ((suffix, phones) in suffixes) {
             if (bare.endsWith(suffix) && bare.length > suffix.length + 1) {
                 val stem = bare.dropLast(suffix.length)
-                lex[stem]?.let { return it + phones.map { p -> Phone(p) } }
+                lexLookup(stem, lex)?.let {
+                    return it + phones.map { p -> Phone(p) }
+                }
             }
         }
         return rulePhones(w)
@@ -820,16 +1194,23 @@ object OfflineEgyptianVoice {
     private fun stripDiacritics(w: String): String =
         w.filterNot { it in 'ً'..'ٟ' || it == 'ٰ' || it == 'ـ' }
 
-    private fun numberPhones(w: String, lex: Map<String, List<Phone>>): List<Phone> {
+    internal fun numberPhones(w: String, lex: Map<String, List<Phone>>): List<Phone> {
         // Arabic-Indic digits and separators count as digits too
         // (wordPhones routes them here via Char.isDigit).
+        // A comma before exactly three digits is a thousands
+        // separator (1,250); otherwise it is a decimal comma (3,5).
         val ascii = buildString {
-            for (ch in w) {
+            for ((index, ch) in w.withIndex()) {
                 when (ch) {
                     in '٠'..'٩' -> append('0' + (ch - '٠'))
                     in '۰'..'۹' -> append('0' + (ch - '۰'))
                     '٫' -> append('.')
-                    ',', '٬' -> Unit
+                    '٬' -> Unit
+                    ',' -> {
+                        val rest = w.substring(index + 1)
+                            .takeWhile { it.isDigit() }
+                        if (rest.length != 3) append('.')
+                    }
                     else -> append(ch)
                 }
             }
@@ -844,25 +1225,26 @@ object OfflineEgyptianVoice {
             return emptyList()
         }
         val words = ArrayList<String>()
-        if (wholePart.length > 15) {
-            // Absurdly long digit strings (ids, codes): read them
-            // digit by digit instead of overflowing a Long/Double.
+        val digitByDigit = wholePart.length > 9 ||
+            (wholePart.length > 1 && wholePart.startsWith("0"))
+        if (digitByDigit) {
+            // Phone numbers, ids, codes: «0100…» must not become
+            // «مليار…» with the leading zero swallowed.
             for (ch in wholePart) {
                 words.add(numberWords((ch - '0').toLong()).first())
             }
         } else {
             words.addAll(numberWords(wholePart.toLongOrNull() ?: 0L))
         }
-        val frac = fracPart.take(2).padEnd(2, '0').toIntOrNull() ?: 0
-        if (frac > 0) {
-            words.add("و")
-            words.addAll(numberWords(frac.toLong()))
-        }
-        return words.flatMap { word ->
-            word.split(' ').flatMap { part ->
-                lex[stripDiacritics(part)] ?: rulePhones(part)
+        if (fracPart.isNotEmpty() && fracPart.any { it != '0' }) {
+            // «3.5» is تلاتة فاصلة خمسة — the old code padded the
+            // fraction to two digits and said «تلاتة وخمسين».
+            words.add("فاصلة")
+            for (ch in fracPart) {
+                words.add(numberWords((ch - '0').toLong()).first())
             }
         }
+        return wordsToPhones(words, lex)
     }
 
     /**
@@ -1043,8 +1425,11 @@ object OfflineEgyptianVoice {
      * stress rule. Approximation by design; the lexicon covers the
      * common words with the model's own front-end pronunciation.
      */
-    private fun rulePhones(word: String): List<Phone> {
+    internal fun rulePhones(word: String): List<Phone> {
+        // Emphasis spelling («حلوووو», «جااامد») collapses to one
+        // long vowel instead of a stutter of repeated vowels.
         val w = word.replace("ـ", "")
+            .replace(Regex("([اوي])\\1+"), "$1")
         if (w.isEmpty()) return emptyList()
         // Article ال + stem.
         if (w.startsWith("ال") && w.length > 3) {
@@ -1096,6 +1481,11 @@ object OfflineEgyptianVoice {
                         out.isEmpty() -> out.add(Phone("w"))
                         out.last().symbol in VOWELS -> out.add(Phone("w"))
                         i == w.lastIndex -> out.add(Phone("u"))
+                        // Glide before a vowel letter: «مواد» mawaad,
+                        // not muu-aad.
+                        w.getOrNull(i + 1) in listOf('ا', 'ى', 'ة') -> {
+                            out.add(Phone("u")); out.add(Phone("w"))
+                        }
                         else -> out.add(Phone("uː"))
                     }
                 }
@@ -1104,6 +1494,11 @@ object OfflineEgyptianVoice {
                         out.isEmpty() -> out.add(Phone("j"))
                         out.last().symbol in VOWELS -> out.add(Phone("j"))
                         i == w.lastIndex -> out.add(Phone("i"))
+                        // Glide before a vowel letter: «سيارة»
+                        // sijjaara-ish, not sii-aara.
+                        w.getOrNull(i + 1) in listOf('ا', 'ى', 'ة') -> {
+                            out.add(Phone("i")); out.add(Phone("j"))
+                        }
                         else -> out.add(Phone("iː"))
                     }
                 }
@@ -1129,11 +1524,10 @@ object OfflineEgyptianVoice {
                 val nextIsVowel = index + 1 < phones.size &&
                     phones[index + 1].symbol in VOWELS
                 if (cluster >= 3 || (cluster == 2 && out.size == 1 && !nextIsVowel)) {
-                    // Break after the first consonant of the cluster.
-                    val last = out.removeAt(out.lastIndex)
+                    // Break AFTER the consonants already emitted
+                    // («صفر» s-f-r -> s-i-f-r, never i-s-i-f-r).
                     out.add(Phone("i"))
-                    out.add(last)
-                    cluster = 2
+                    cluster = 1
                 }
                 out.add(phone)
             }

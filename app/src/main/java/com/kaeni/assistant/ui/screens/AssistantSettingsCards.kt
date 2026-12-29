@@ -58,6 +58,7 @@ import com.kaeni.assistant.actions.ContactsHelper
 import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.MasryBrain
 import com.kaeni.assistant.ai.OfflineBrain
+import com.kaeni.assistant.data.ModelVault
 import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.HabitStore
 import com.kaeni.assistant.data.MemoryStore
@@ -67,6 +68,7 @@ import com.kaeni.assistant.home.HomeAssistantClient
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.KaeniUiState
 import com.kaeni.assistant.model.VoiceEngine
+import com.kaeni.assistant.voice.GeminiTts
 import com.kaeni.assistant.voice.OfflineEgyptianVoice
 import com.kaeni.assistant.service.KaeniAccessibilityService
 import com.kaeni.assistant.service.KaeniService
@@ -112,6 +114,7 @@ fun AssistantSettingsCards(
     MasryBrainCard(accentColor)
     MemoryCard(accentColor)
     WhatsAppCard(accentColor)
+    CallPhoneCard(accentColor)
     NotificationsCard(accentColor)
     WeatherPrayerCard(accentColor)
     VisionCard(accentColor)
@@ -134,8 +137,8 @@ private fun NoKeyStatusCard(accentColor: Color, uiState: KaeniUiState, settings:
     AssistantCard(title = "وضع من غير مفتاح") {
         Text(
             text = if (hasKey) {
-                "فيه مفتاح محطوط، والكلام اليومي بيرد من المخ اللي على الموبايل لو محمّل، " +
-                    "والأسئلة الصعبة على المفتاح."
+                "فيه مفتاح محطوط، فالمخ الأونلاين بيرد الأول دايماً، " +
+                    "والمخ اللي على الموبايل احتياطي بس لو النت قطع أو المفتاح خلص حده."
             } else {
                 "مفيش أي مفتاح محطوط، وكائني شغال من الموبايل نفسه: الأوامر المحلية " +
                     "دايماً، والكلام العام من المخ المحمّل. مش محتاج تفعّل حاجة بإيدك."
@@ -145,7 +148,8 @@ private fun NoKeyStatusCard(accentColor: Color, uiState: KaeniUiState, settings:
         Text(
             text = line(masry, "المخ المصري محمّل وبيرد على الكلام من غير مفتاح",
                 "المخ المصري مش محمّل") + "\n" +
-                line(small, "المخ الصغير محمّل", "المخ الصغير مش محمّل") + "\n" +
+                line(small, "المخ الصغير محمّل (ملفه محفوظ، بره الطريق الافتراضي " +
+                    "طالما فيه مفتاح أو مخ مصري)", "المخ الصغير مش محمّل") + "\n" +
                 line(hearing, "السماع الأوفلاين محمّل وبيشتغل من غير نت",
                     "السماع الأوفلاين مش محمّل (السماع على جوجل ومحتاج نت)") + "\n" +
                 line(voice, "الصوت المصري محمّل" +
@@ -207,11 +211,22 @@ private fun DiagnosticsCard(
                     line(OfflineBrain.isDownloaded(context), "المخ الصغير محمّل", "المخ الصغير مش محمّل"),
                     line(OfflineStt.isDownloaded(context), "السماع الأوفلاين محمّل", "السماع الأوفلاين مش محمّل"),
                     line(OfflineEgyptianVoice.isDownloaded(context), "الصوت المصري محمّل", "الصوت المصري مش محمّل"),
-                    "الصوت الحالي: " + when (settings.voiceEngine) {
-                        VoiceEngine.DEVICE -> "صوت الجهاز"
-                        VoiceEngine.OFFLINE_MALE -> "المصري الأوفلاين (راجل)"
-                        VoiceEngine.OFFLINE_FEMALE -> "المصري الأوفلاين (ست)"
-                    },
+                    "الصوت الحالي: " + uiState.activeVoiceEngineLabel,
+                    "آخر رد جاي منين: " +
+                        uiState.lastReplySourceLabel.ifBlank { "لسه مفيش رد في الجلسة دي" },
+                    GeminiTts.statusLabel(),
+                    line(
+                        ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.CALL_PHONE
+                        ) == PackageManager.PERMISSION_GRANTED,
+                        "إذن الاتصال المباشر مفعّل",
+                        "إذن الاتصال المباشر مش مفعّل (هيفتح شاشة الاتصال بس)"
+                    ),
+                    line(
+                        settings.phoneActionsEnabled,
+                        "التحكم في الموبايل مفعّل",
+                        "التحكم في الموبايل مقفول من الإعدادات"
+                    ),
                     "الصحيان بالاسم: " + if (settings.wakeWordEnabled) "مفعّل" else "مقفول",
                     "عينات صوتك المسجلة: ${uiState.wakeTemplateCount}"
                 ).joinToString("\n")
@@ -341,6 +356,62 @@ private fun WhatsAppCard(accentColor: Color) {
             requestText = "فعّل إذن جهات الاتصال",
             accentColor = accentColor,
             onClick = { launcher.launch(Manifest.permission.READ_CONTACTS) }
+        )
+    }
+}
+
+@Composable
+private fun CallPhoneCard(accentColor: Color) {
+    val context = LocalContext.current
+    var callGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.CALL_PHONE
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var contactsGranted by remember {
+        mutableStateOf(ContactsHelper.hasPermission(context))
+    }
+    val callLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { result -> callGranted = result }
+    val contactsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { result -> contactsGranted = result }
+    LaunchedEffect(Unit) {
+        callGranted = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+        contactsGranted = ContactsHelper.hasPermission(context)
+    }
+
+    AssistantCard(title = "اتصال بالاسم") {
+        Text(
+            text = "قوله «اتصل بفلان» فيتصل على طول من غير ما تدوس حاجة، " +
+                "لو إذن الاتصال مفعّل. من غير الإذن هيفتح شاشة الاتصال " +
+                "بالرقم جاهز وإنت تدوس زر الاتصال الأخضر، وهيقولك كده بصوت " +
+                "مش هيسكت. الاتصال بالاسم محتاج إذن جهات الاتصال كمان عشان " +
+                "يلاقي الرقم، وجهات اتصالك مبتطلعش من الموبايل. ولو مفتاح " +
+                "«التحكم في الموبايل» مقفول من الإعدادات، هيقولك السبب كامل " +
+                "ومش هينفذ لحد ما تفعّله.",
+            color = TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp
+        )
+        PermissionRow(
+            granted = callGranted,
+            grantedText = "إذن الاتصال المباشر مفعّل ✓",
+            requestText = "فعّل إذن الاتصال المباشر",
+            accentColor = accentColor,
+            onClick = { callLauncher.launch(Manifest.permission.CALL_PHONE) }
+        )
+        PermissionRow(
+            granted = contactsGranted,
+            grantedText = "إذن جهات الاتصال مفعّل ✓",
+            requestText = "فعّل إذن جهات الاتصال (للاتصال بالاسم)",
+            accentColor = accentColor,
+            onClick = { contactsLauncher.launch(Manifest.permission.READ_CONTACTS) }
         )
     }
 }
@@ -684,6 +755,7 @@ private fun MorningGreetingCard(accentColor: Color) {
 @Composable
 private fun HabitsCard(accentColor: Color) {
     var enabled by remember { mutableStateOf(AssistantPrefs.habitLearningEnabled) }
+    var habitReply by remember { mutableStateOf(AssistantPrefs.habitReplyEnabled) }
     var usualWake by remember { mutableStateOf(HabitStore.usualWakeMinute()) }
     var topQuestions by remember { mutableStateOf(HabitStore.topQuestions()) }
     var cleared by remember { mutableStateOf(false) }
@@ -697,8 +769,9 @@ private fun HabitsCard(accentColor: Color) {
             text = "الخصوصية بصراحة: كائني بيلاحظ حاجتين بس وبيحفظهم على موبايلك " +
                 "ومبيطلعوش منه أبداً: إمتى بتصحى عادة (أول فتح للموبايل بعد نوم طويل)، " +
                 "وإيه الأسئلة اللي بتكررها وإمتى وآخر رد عليها. مبيتابعش تطبيقاتك " +
-                "ولا مكانك ولا كلامك مع حد. بيستخدم ده في تحية الصبح وفي ردود جاهزة " +
-                "لأسئلتك المتكررة من غير ما يستهلك مفاتيح. الأسئلة اللي إجابتها بتتغير " +
+                "ولا مكانك ولا كلامك مع حد. بيستخدم ده في تحية الصبح. الرد من " +
+                "عادة محفوظة مقفول افتراضياً عشان الرد القديم ميحجبش المخ، " +
+                "وتقدر تفعّله تحت بنفسك. الأسئلة اللي إجابتها بتتغير " +
                 "(طقس، أخبار، أسعار، النهارده) عمره ما بيرد عليها من الذاكرة.",
             color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
         )
@@ -709,6 +782,14 @@ private fun HabitsCard(accentColor: Color) {
         ) {
             enabled = it
             AssistantPrefs.habitLearningEnabled = it
+        }
+        AssistantSwitchRow(
+            label = "رد من العادة المحفوظة بدل المخ (مقفول افتراضياً)",
+            checked = habitReply,
+            accentColor = accentColor
+        ) {
+            habitReply = it
+            AssistantPrefs.habitReplyEnabled = it
         }
         val wake = usualWake
         Text(
@@ -894,15 +975,16 @@ private fun OfflineBrainCard(accentColor: Color, uiState: KaeniUiState) {
     AssistantCard(title = "المخ الأوفلاين الصغير") {
         Text(
             text = "نموذج ${OfflineBrain.MODEL_DISPLAY_NAME} بيتحمل مرة واحدة " +
-                "(${OfflineBrain.MODEL_SIZE_LABEL}) وبيفضل على الموبايل. بعدها الكلام " +
-                "اليومي يترد عليه من الموبايل نفسه من غير مفاتيح ومن غير نت، " +
-                "والمفاتيح المجانية للأسئلة الصعبة بس. الحقيقة: مصري المخ الصغير " +
+                "(${OfflineBrain.MODEL_SIZE_LABEL}) وبيفضل على الموبايل. هو احتياطي " +
+                "أخير بس: بيرد لو مفيش أي مفتاح ومفيش مخ مصري محمّل. طول ما فيه " +
+                "مفتاح أو MasryGPT، هو بره الطريق الافتراضي وملفه محفوظ زي ما هو. " +
+                "الحقيقة: مصري المخ الصغير " +
                 "أضعف وأقرب للفصحى من المخ الأونلاين، وردوده أبسط وممكن يغلط بثقة، " +
                 "وأول رد بياخد ثواني وبياكل رام وهو بيرد. الأحسن تنزّله على واي فاي.",
             color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
         )
         AssistantSwitchRow(
-            label = "استخدم المخ الأوفلاين للكلام اليومي",
+            label = "المخ الأوفلاين احتياطي عند فشل الأونلاين (الأونلاين أولاً دايماً مع مفتاح)",
             checked = enabled,
             accentColor = accentColor
         ) {
@@ -920,6 +1002,12 @@ private fun OfflineBrainCard(accentColor: Color, uiState: KaeniUiState) {
                     "(لو وقف، كمل من هنا وهيكمل من مكانه)",
                 color = TextSecondary, fontSize = 12.sp
             )
+            OutlinedButton(
+                onClick = { sendServiceAction(KaeniService.ACTION_CANCEL_DOWNLOAD) },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(text = "وقّف التحميل (اللي نزل محفوظ)", color = ErrorAmber, fontSize = 13.sp)
+            }
         }
         if (uiState.offlineBrainMessage.isNotBlank()) {
             Text(
@@ -981,6 +1069,7 @@ private fun MasryBrainCard(accentColor: Color) {
     val scope = rememberCoroutineScope()
     var downloaded by remember { mutableStateOf(MasryBrain.isDownloaded(context)) }
     var downloading by remember { mutableStateOf(false) }
+    var downloadJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var progress by remember { mutableStateOf(0f) }
     var message by remember { mutableStateOf("") }
     var useMasry by remember { mutableStateOf(AssistantPrefs.offlineBrainChoice == "masry") }
@@ -992,7 +1081,8 @@ private fun MasryBrainCard(accentColor: Color) {
                 "ومصريته أحسن بكتير من المخ الصغير. الحقيقة: أبطأ حوالي ٣ مرات " +
                 "(الرد بياخد ثواني)، وبياكل رام حوالي ١.٣–١.٨ جيجا وهو بيرد ويسخّن " +
                 "الموبايل مع الكلام الطويل، ولسه نموذج صغير ممكن يغلط بثقة. " +
-                "نزّله على واي فاي، واختار تحت مين يرد على الكلام اليومي.",
+                "نزّله على واي فاي. هو المخ الأوفلاين الوحيد في الطريق: بيرد " +
+                "من غير مفتاح، واحتياطي لو الأونلاين وقع.",
             color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
         )
         if (!canRun) {
@@ -1002,7 +1092,7 @@ private fun MasryBrainCard(accentColor: Color) {
             )
         }
         AssistantSwitchRow(
-            label = "المخ المصري هو اللي يرد على الكلام اليومي",
+            label = "المخ المصري هو المخ الأوفلاين (بدل الصغير)",
             checked = useMasry,
             accentColor = accentColor
         ) {
@@ -1019,6 +1109,16 @@ private fun MasryBrainCard(accentColor: Color) {
                 text = "بيتحمل… ${(progress * 100).toInt()}٪ (لو وقف، كمل من هنا وهيكمل من مكانه)",
                 color = TextSecondary, fontSize = 12.sp
             )
+            OutlinedButton(
+                onClick = {
+                    downloadJob?.cancel()
+                    downloading = false
+                    message = "وقف التحميل، اللي نزل محفوظ وهيكمل من مكانه."
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(text = "وقّف التحميل (اللي نزل محفوظ)", color = ErrorAmber, fontSize = 13.sp)
+            }
         }
         if (message.isNotBlank()) {
             Text(text = message, color = TextPrimary, fontSize = 12.sp, lineHeight = 17.sp)
@@ -1028,7 +1128,7 @@ private fun MasryBrainCard(accentColor: Color) {
                 onClick = {
                     downloading = true
                     message = ""
-                    scope.launch {
+                    downloadJob = scope.launch {
                         val result = MasryBrain.download(context) { progress = it }
                         downloading = false
                         downloaded = MasryBrain.isDownloaded(context)
@@ -1142,6 +1242,7 @@ private fun OfflineSttCard(accentColor: Color) {
     val scope = rememberCoroutineScope()
     var downloaded by remember { mutableStateOf(OfflineStt.isDownloaded(context)) }
     var downloading by remember { mutableStateOf(false) }
+    var downloadJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var progress by remember { mutableStateOf(0f) }
     var message by remember { mutableStateOf("") }
     var preferred by remember { mutableStateOf(AssistantPrefs.offlineSttPreferred) }
@@ -1168,6 +1269,16 @@ private fun OfflineSttCard(accentColor: Color) {
                 modifier = Modifier.fillMaxWidth(), color = accentColor
             )
             Text(text = "بيتحمل… ${(progress * 100).toInt()}٪", color = TextSecondary, fontSize = 12.sp)
+            OutlinedButton(
+                onClick = {
+                    downloadJob?.cancel()
+                    downloading = false
+                    message = "وقف التحميل، اللي نزل محفوظ وهيكمل من مكانه."
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(text = "وقّف التحميل (اللي نزل محفوظ)", color = ErrorAmber, fontSize = 13.sp)
+            }
         }
         if (message.isNotBlank()) {
             Text(text = message, color = TextPrimary, fontSize = 12.sp, lineHeight = 17.sp)
@@ -1176,7 +1287,7 @@ private fun OfflineSttCard(accentColor: Color) {
             Button(
                 onClick = {
                     downloading = true; message = ""
-                    scope.launch {
+                    downloadJob = scope.launch {
                         val result = OfflineStt.download(context) { progress = it }
                         downloading = false
                         downloaded = OfflineStt.isDownloaded(context)

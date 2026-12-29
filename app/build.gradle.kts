@@ -1,8 +1,42 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
+
+// Fixed signing (0.14.4): earlier builds silently used whatever
+// ephemeral ~/.android/debug.keystore the build environment had,
+// so the signer changed between versions and an update could not
+// install over the previous install. The one fixed Kaeni keystore
+// now lives OUTSIDE this public repo in
+// ~/workspace/private/kaeni-signing/ (signing.properties there).
+// KAENI_SIGNING_PROPERTIES may point elsewhere. When the private
+// file is absent (fresh public clone / CI) the build falls back to
+// the platform debug key and must not be shipped to the user; the
+// acceptance gate checks the signer fingerprint.
+val kaeniSigningPropsFile: File? = listOfNotNull(
+    System.getenv("KAENI_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }
+        ?.let { file(it) },
+    file("${rootDir}/../private/kaeni-signing/signing.properties")
+).firstOrNull { it.isFile }
+val kaeniSigningProps: Properties? =
+    kaeniSigningPropsFile?.let { propsFile ->
+        Properties().also { props ->
+            propsFile.inputStream().use { props.load(it) }
+        }
+    }
+val kaeniStoreFile: File? =
+    if (kaeniSigningProps != null && kaeniSigningPropsFile != null) {
+        val raw = kaeniSigningProps.getProperty("storeFile", "kaeni.keystore")
+        val asFile = File(raw)
+        if (asFile.isAbsolute) asFile
+        else File(kaeniSigningPropsFile.absoluteFile.parentFile, raw)
+    } else {
+        null
+    }
 
 android {
     namespace = "com.kaeni.assistant"
@@ -12,8 +46,8 @@ android {
         applicationId = "com.kaeni.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "0.14.3"
+        versionCode = 24
+        versionName = "0.14.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -77,8 +111,27 @@ android {
         }
     }
 
+    signingConfigs {
+        if (kaeniSigningProps != null && kaeniStoreFile != null) {
+            create("kaeniFixed") {
+                storeFile = kaeniStoreFile
+                storePassword = kaeniSigningProps.getProperty("storePassword")
+                keyAlias = kaeniSigningProps.getProperty("keyAlias")
+                keyPassword = kaeniSigningProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (kaeniSigningProps != null && kaeniStoreFile != null) {
+                signingConfig = signingConfigs.getByName("kaeniFixed")
+            }
+        }
         release {
+            if (kaeniSigningProps != null && kaeniStoreFile != null) {
+                signingConfig = signingConfigs.getByName("kaeniFixed")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

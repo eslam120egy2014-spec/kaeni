@@ -1,4 +1,5 @@
 package com.kaeni.assistant.ai
+import com.kaeni.assistant.data.ModelVault
 
 import android.app.ActivityManager
 import android.content.Context
@@ -218,6 +219,24 @@ object MasryBrain {
     suspend fun download(
         context: Context,
         onProgress: (Float) -> Unit
+    ): Result<Unit> = try {
+        ModelVault.withSingleDownload {
+            // External vault first: a reinstall restores locally,
+            // zero network, instead of re-downloading.
+            ModelVault.importOne(context, ModelVault.spec("masry"))
+            val result = downloadInternal(context, onProgress)
+            if (result.isSuccess) {
+                ModelVault.exportOne(context, ModelVault.spec("masry"))
+            }
+            result
+        }
+    } catch (e: IllegalStateException) {
+        Result.failure(e)
+    }
+
+    private suspend fun downloadInternal(
+        context: Context,
+        onProgress: (Float) -> Unit
     ): Result<Unit> {
         // Capture before queueing on the mutex: a delete pressed
         // while this download waits must still abort it.
@@ -325,6 +344,19 @@ object MasryBrain {
                     return@withContext Result.failure(
                         IllegalStateException(
                             "السيرفر رد بـ $code، جرب تاني على واي فاي ثابت."
+                        )
+                    )
+                }
+                if (ModelVault.rangeDecision(existing, code) ==
+                    ModelVault.RangeDecision.KEEP_PART_AND_FAIL
+                ) {
+                    // Server ignored the resume: keep the partial
+                    // bytes instead of truncating and re-downloading
+                    // everything from zero.
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "السيرفر ما كملش من مكان ما وقفنا، فحفظت اللي نزل " +
+                                "وما بدأتش من الصفر. دوس تحميل تاني."
                         )
                     )
                 }

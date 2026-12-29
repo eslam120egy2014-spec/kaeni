@@ -1,5 +1,7 @@
 package com.kaeni.assistant.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -63,6 +65,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -75,6 +78,8 @@ import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.AiResult
 import com.kaeni.assistant.ai.ModelsResult
 import com.kaeni.assistant.ai.UsageCounter
+import com.kaeni.assistant.data.BackupManager
+import com.kaeni.assistant.data.ModelVault
 import com.kaeni.assistant.model.AiProvider
 import com.kaeni.assistant.model.FaceStyle
 import com.kaeni.assistant.model.RobotMood
@@ -83,6 +88,7 @@ import com.kaeni.assistant.ui.components.RobotFace
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.KaeniUiState
 import com.kaeni.assistant.model.VoiceEngine
+import com.kaeni.assistant.voice.GeminiTts
 import com.kaeni.assistant.wake.WakePhrase
 import com.kaeni.assistant.ui.theme.AccentOptions
 import com.kaeni.assistant.ui.theme.BorderSubtle
@@ -93,7 +99,9 @@ import com.kaeni.assistant.ui.theme.SurfaceElevated
 import com.kaeni.assistant.ui.theme.TextPrimary
 import com.kaeni.assistant.ui.theme.TextSecondary
 import com.kaeni.assistant.ui.theme.parseHexColor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
@@ -142,6 +150,83 @@ fun SettingsScreen(
     var openRouterTestMessage by remember { mutableStateOf<String?>(null) }
     var openRouterTestOk by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { usageCounts = UsageCounter.todayCounts() }
+
+    // Backup export/import (0.14.4): settings + keys + memory +
+    // wake templates into one user-picked zip; models are listed,
+    // not copied. The file contains API keys — warn in the card.
+    val backupContext = LocalContext.current
+    var backupMessage by remember { mutableStateOf<String?>(null) }
+    var backupBusy by remember { mutableStateOf(false) }
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        backupBusy = true
+        scope.launch {
+            backupMessage = try {
+                val s = withContext(Dispatchers.IO) {
+                    BackupManager.export(backupContext, uri)
+                }
+                "اتحفظت النسخة الاحتياطية: إعدادات ومفاتيح وذاكرة " +
+                    "(${s.prefsFiles} ملفات) وعينات صحيان (${s.wakeFiles}). " +
+                    "التحميلات مش جواها؛ الموجود منها ${s.modelsPresent.size} " +
+                    "والمحتاج تحميل ${s.modelsMissing.size}."
+            } catch (e: Exception) {
+                "ما اتحفظتش: ${e.message ?: "خطأ غير معروف"}"
+            }
+            backupBusy = false
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        backupBusy = true
+        scope.launch {
+            backupMessage = try {
+                val s = withContext(Dispatchers.IO) {
+                    BackupManager.import(backupContext, uri)
+                }
+                "استرجعت النسخة: إعدادات ${if (s.settingsRestored) "تمام" else "مش موجودة"}، " +
+                    "ذاكرة وبيانات (${s.prefsFiles} ملفات)، عينات صحيان (${s.wakeFiles}). " +
+                    if (s.modelsMissing.isEmpty()) {
+                        "كل التحميلات موجودة."
+                    } else {
+                        "لسه محتاج تحمّل ${s.modelsMissing.size} من التحميلات من كروتها تحت."
+                    }
+            } catch (e: Exception) {
+                "ما استرجعتش: ${e.message ?: "خطأ غير معروف"}"
+            }
+            backupBusy = false
+        }
+    }
+
+    // External model vault (0.14.5): big downloads live in a
+    // user-picked folder outside app data, so uninstall/reinstall
+    // restores them locally instead of re-downloading ~1.6 GB.
+    var vaultMessage by remember { mutableStateOf<String?>(null) }
+    var vaultBusy by remember { mutableStateOf(false) }
+    var vaultChosen by remember {
+        mutableStateOf(ModelVault.vaultUri(backupContext) != null)
+    }
+    val vaultLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        ModelVault.setVaultUri(backupContext, uri)
+        vaultChosen = true
+        vaultBusy = true
+        scope.launch {
+            vaultMessage = try {
+                withContext(Dispatchers.IO) {
+                    ModelVault.syncAll(backupContext).summary()
+                }
+            } catch (e: Exception) {
+                "ما كملش: ${e.message ?: "خطأ غير معروف"}"
+            }
+            vaultBusy = false
+        }
+    }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Column(
@@ -287,10 +372,18 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    // Strongest first; lite/mini/free are quota
+                    // fallbacks, not the default brain.
                     val defaultPresets = if (settings.provider == AiProvider.GEMINI) {
-                        listOf("gemini-3.5-flash-lite", "gemini-helium", "gemini-flash-latest")
+                        listOf(
+                            "gemini-flash-latest", "gemini-3.8-flash",
+                            "gemini-3.6-flash", "gemini-3.5-flash-lite"
+                        )
                     } else {
-                        listOf("gpt-4o-mini", "gpt-4.1-mini", "openai/gpt-oss-120b", "openrouter/free")
+                        listOf(
+                            "openai/gpt-oss-120b", "gpt-4.1-mini",
+                            "gpt-4o-mini", "openrouter/free"
+                        )
                     }
                     val presets = if (settings.provider == AiProvider.GEMINI && fetchedModels.isNotEmpty()) {
                         fetchedModels
@@ -668,7 +761,32 @@ fun SettingsScreen(
                 // 1c. Today's request counter: see the burn, don't guess it
                 SettingsCard(title = "عدّاد طلبات النهاردة") {
                     Text(
-                        text = "كام طلب راح فعلاً لكل مزود النهاردة. الكلام اليومي (تحية، ساعة، بطارية، فتح تطبيق...) بيرد من الجهاز ومبيتحسبش هنا. لو رقم بيزيد بسرعة، يبقى أسئلة كتير بتروح للمخ أو صوت Gemini شغال.",
+                        text = "كام طلب راح فعلاً لكل مزود النهاردة. الكلام اليومي (تحية، ساعة، بطارية، فتح تطبيق...) بيرد من الجهاز ومبيتحسبش هنا.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                    // Which brain actually answered last, and the
+                    // order the entered keys will be tried in. A
+                    // weak default no longer shadows a stronger key.
+                    val brainOrder = AiClient.brainOrderLabels(settings)
+                    Text(
+                        text = if (AiClient.lastBrainLabel.isNotBlank()) {
+                            "آخر مخ رد عليك: ${AiClient.lastBrainLabel}"
+                        } else {
+                            "آخر مخ رد عليك: لسه مفيش رد أونلاين من ساعة ما فتحت التطبيق"
+                        },
+                        color = accentColor,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                    Text(
+                        text = if (brainOrder.isEmpty()) {
+                            "ترتيب المحاولة: مفيش مفتاح أونلاين، الرد من الجهاز بس"
+                        } else {
+                            "ترتيب المحاولة بالمفاتيح اللي دخلتها: " +
+                                brainOrder.joinToString(" ← ")
+                        },
                         color = TextSecondary,
                         fontSize = 12.sp,
                         lineHeight = 18.sp
@@ -1185,8 +1303,9 @@ fun SettingsScreen(
                     )
                 }
 
-                // 5. Voice: offline Egyptian model or device voice only.
-                // No Microsoft/Edge voice and no cloud TTS anymore.
+                // 5. Voice: Gemini TTS (user's free key) by default,
+                // tiny-voca offline fallback, device voice last.
+                // No Microsoft/Edge voice, ever.
                 SettingsCard(title = "الصوت") {
                     Text(
                         text = "المحرّك الحالي: ${uiState.activeVoiceEngineLabel}",
@@ -1194,10 +1313,135 @@ fun SettingsScreen(
                         fontSize = 12.sp
                     )
                     Text(
-                        text = "الصوت المصري الأوفلاين بيشتغل على الموبايل نفسه: " +
-                            "من غير نت ومن غير مفتاح ومن غير حد استخدام، بعد ما " +
-                            "ينزل مرة واحدة (حوالي ٢٧ ميجا). قبل ما ينزل، أو لو " +
-                            "معرفش ينطق جملة، كائني بيكلمك بصوت الجهاز.",
+                        text = "الافتراضي: صوت Gemini بمفتاحك المجاني (صفر تكلفة " +
+                            "جوه حدّه المجاني) طول ما فيه مفتاح Gemini ونت. " +
+                            "لو النت قطع أو الحد خلص (429) أو حصل فشل، بيقع " +
+                            "للصوت المصري الأوفلاين tiny-voca على الموبايل، " +
+                            "وبعده صوت الجهاز — من غير تبديل صوت في نص الجملة. " +
+                            "اختيارك الصريح لأي صوت تحت بيتلغي بيه الافتراضي ده. " +
+                            "بصراحة: جودة Gemini بالمصري لسه محتاجة تجربتك بمفتاحك، " +
+                            "مش وعد مني.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                    SettingSwitchRow(
+                        title = "صوت Gemini بالمفتاح المجاني (الافتراضي مع مفتاح ونت)",
+                        subtitle = GeminiTts.statusLabel(),
+                        checked = settings.useGeminiTts,
+                        accentColor = accentColor,
+                        onCheckedChange = { v ->
+                            onUpdateSettings {
+                                it.copy(
+                                    useGeminiTts = v,
+                                    geminiTtsChoiceExplicit = true,
+                                    voiceEngine = if (v) VoiceEngine.GEMINI
+                                    else it.voiceEngine
+                                )
+                            }
+                        }
+                    )
+                    Text(
+                        text = "نموذج Gemini TTS",
+                        color = TextSecondary, fontSize = 12.sp
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "gemini-3.8-flash-lite-tts",
+                            "gemini-3.8-flash-tts"
+                        ).forEach { model ->
+                            FilterChip(
+                                selected = settings.geminiTtsModel == model,
+                                onClick = {
+                                    onUpdateSettings {
+                                        it.copy(
+                                            geminiTtsModel = model,
+                                            geminiTtsChoiceExplicit = true
+                                        )
+                                    }
+                                },
+                                label = { Text(model, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = accentColor.copy(alpha = 0.18f),
+                                    selectedLabelColor = accentColor
+                                )
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = settings.geminiTtsModel,
+                        onValueChange = { v ->
+                            onUpdateSettings {
+                                it.copy(
+                                    geminiTtsModel = v,
+                                    geminiTtsChoiceExplicit = true
+                                )
+                            }
+                        },
+                        label = { Text("نموذج Gemini TTS (قابل للتعديل)") },
+                        singleLine = true,
+                        colors = kaeniTextFieldColors(accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = "صوت Gemini (اسم الصوت الجاهز)",
+                        color = TextSecondary, fontSize = 12.sp
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda")
+                            .forEach { voice ->
+                                FilterChip(
+                                    selected = settings.geminiTtsVoice == voice,
+                                    onClick = {
+                                        onUpdateSettings {
+                                            it.copy(
+                                                geminiTtsVoice = voice,
+                                                geminiTtsChoiceExplicit = true
+                                            )
+                                        }
+                                    },
+                                    label = { Text(voice, fontSize = 11.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = accentColor.copy(alpha = 0.18f),
+                                        selectedLabelColor = accentColor
+                                    )
+                                )
+                            }
+                    }
+                    OutlinedTextField(
+                        value = settings.geminiTtsVoice,
+                        onValueChange = { v ->
+                            onUpdateSettings {
+                                it.copy(
+                                    geminiTtsVoice = v,
+                                    geminiTtsChoiceExplicit = true
+                                )
+                            }
+                        },
+                        label = { Text("اسم صوت Gemini") },
+                        singleLine = true,
+                        colors = kaeniTextFieldColors(accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = settings.geminiTtsStyle,
+                        onValueChange = { v ->
+                            onUpdateSettings {
+                                it.copy(
+                                    geminiTtsStyle = v,
+                                    geminiTtsChoiceExplicit = true
+                                )
+                            }
+                        },
+                        label = { Text("أسلوب نطق Gemini (تعليمة قبل النص)") },
+                        minLines = 2,
+                        maxLines = 3,
+                        colors = kaeniTextFieldColors(accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = "الصوت المصري الأوفلاين (tiny-voca) هو البديل من غير " +
+                            "نت ومن غير مفتاح بعد تحميله مرة واحدة (حوالي ٢٧ ميجا).",
                         color = TextSecondary,
                         fontSize = 12.sp,
                         lineHeight = 17.sp
@@ -1261,8 +1505,10 @@ fun SettingsScreen(
                     )
                     VoiceEngine.entries.forEach { engine ->
                         val selected = settings.voiceEngine == engine
-                        val needsDownload = engine != VoiceEngine.DEVICE &&
-                            !uiState.offlineVoiceDownloaded
+                        val needsDownload =
+                            (engine == VoiceEngine.OFFLINE_MALE ||
+                                engine == VoiceEngine.OFFLINE_FEMALE) &&
+                                !uiState.offlineVoiceDownloaded
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1278,7 +1524,18 @@ fun SettingsScreen(
                                     RoundedCornerShape(12.dp)
                                 )
                                 .clickable {
-                                    onUpdateSettings { it.copy(voiceEngine = engine) }
+                                    onUpdateSettings {
+                                        it.copy(
+                                            voiceEngine = engine,
+                                            // Explicit choice: picking
+                                            // Gemini turns it on, picking
+                                            // anything else turns the
+                                            // Gemini default off.
+                                            useGeminiTts =
+                                                engine == VoiceEngine.GEMINI,
+                                            geminiTtsChoiceExplicit = true
+                                        )
+                                    }
                                 }
                                 .padding(horizontal = 12.dp, vertical = 9.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1295,6 +1552,13 @@ fun SettingsScreen(
                                         FontWeight.Normal
                                     }
                                 )
+                                if (engine == VoiceEngine.GEMINI) {
+                                    Text(
+                                        text = "محتاج مفتاح Gemini ونت؛ البديل الأوفلاين ثم الجهاز",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
                                 if (needsDownload) {
                                     Text(
                                         text = "هيشتغل بعد ما تحمّل الصوت، ولحد كده صوت الجهاز",
@@ -1411,6 +1675,118 @@ fun SettingsScreen(
                                 fontSize = 12.sp
                             )
                         }
+                    }
+                }
+
+                SettingsCard(title = "نسخة احتياطية (تصدير / استيراد)") {
+                    Text(
+                        text = "احفظ إعداداتك ومفاتيحك وذاكرتك وعينات الصحيان في ملف واحد، " +
+                            "واسترجعها بعد أي إعادة تثبيت. التحميلات الكبيرة مش جوه الملف " +
+                            "وبيبان لك إيه منها ناقص. خلي بالك: الملف فيه مفاتيحك، " +
+                            "فاحفظه في مكان أمين وما تبعتهوش لحد.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { exportLauncher.launch("kaeni-backup.zip") },
+                            enabled = !backupBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = accentColor,
+                                contentColor = OledBlack
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("صدّر نسخة احتياطية", fontWeight = FontWeight.Medium)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                importLauncher.launch(
+                                    arrayOf("application/zip", "application/octet-stream")
+                                )
+                            },
+                            enabled = !backupBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("استرجع نسخة", color = TextPrimary)
+                        }
+                    }
+                    if (backupBusy) {
+                        CircularProgressIndicator(
+                            color = accentColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    backupMessage?.let { msg ->
+                        Text(text = msg, color = TextSecondary, fontSize = 12.sp)
+                    }
+                }
+
+                SettingsCard(title = "مجلد التحميلات الخارجي") {
+                    Text(
+                        text = "التحميلات الكبيرة (المخ المصري حوالي ٩٨٦ ميجا، " +
+                            "السماع حوالي ٧٣، الصوت حوالي ٢٧) تتحفظ في مجلد " +
+                            "تختاره بره بيانات التطبيق، فلو مسحت كائني وثبّته " +
+                            "تاني يلاقيها جاهزة من غير ما يعيد تحميلها ويسحب " +
+                            "من الباقة. اختار المجلد مرة واحدة، وبعد أي إعادة " +
+                            "تثبيت اختار نفس المجلد فيسترجع كل حاجة محلياً. " +
+                            "كل تحميل جديد بيتحفظ فيه لوحده بعد ما يخلص.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { vaultLauncher.launch(null) },
+                            enabled = !vaultBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = accentColor,
+                                contentColor = OledBlack
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                if (vaultChosen) "غيّر المجلد" else "اختار مجلد التحميلات",
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                vaultBusy = true
+                                scope.launch {
+                                    vaultMessage = try {
+                                        withContext(Dispatchers.IO) {
+                                            ModelVault.syncAll(backupContext).summary()
+                                        }
+                                    } catch (e: Exception) {
+                                        "ما كملش: ${e.message ?: "خطأ غير معروف"}"
+                                    }
+                                    vaultBusy = false
+                                }
+                            },
+                            enabled = !vaultBusy && vaultChosen,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("زامن دلوقتي", color = TextPrimary)
+                        }
+                    }
+                    if (vaultBusy) {
+                        CircularProgressIndicator(
+                            color = accentColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    vaultMessage?.let { msg ->
+                        Text(text = msg, color = TextSecondary, fontSize = 12.sp)
                     }
                 }
 

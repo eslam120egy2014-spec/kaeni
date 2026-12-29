@@ -1,4 +1,5 @@
 package com.kaeni.assistant.speech
+import com.kaeni.assistant.data.ModelVault
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
@@ -212,6 +213,26 @@ object OfflineStt {
     suspend fun download(
         context: Context,
         onProgress: (Float) -> Unit
+    ): Result<Unit> = try {
+        ModelVault.withSingleDownload {
+            // External vault first: a reinstall restores locally,
+            // zero network, instead of re-downloading.
+            ModelVault.importOne(context, ModelVault.spec("midad"))
+            ModelVault.importOne(context, ModelVault.spec("midad-tokenizer"))
+            val result = downloadInternal(context, onProgress)
+            if (result.isSuccess) {
+                ModelVault.exportOne(context, ModelVault.spec("midad"))
+                ModelVault.exportOne(context, ModelVault.spec("midad-tokenizer"))
+            }
+            result
+        }
+    } catch (e: IllegalStateException) {
+        Result.failure(e)
+    }
+
+    private suspend fun downloadInternal(
+        context: Context,
+        onProgress: (Float) -> Unit
     ): Result<Unit> {
         // Capture before queueing on the mutex: a delete pressed
         // while this download waits must still abort it.
@@ -339,6 +360,14 @@ object OfflineStt {
             if (code != HttpURLConnection.HTTP_OK && !append) {
                 throw IllegalStateException(
                     "السيرفر رد بـ $code، جرب تاني على واي فاي ثابت."
+                )
+            }
+            if (ModelVault.rangeDecision(existing, code) ==
+                ModelVault.RangeDecision.KEEP_PART_AND_FAIL
+            ) {
+                throw IllegalStateException(
+                    "السيرفر ما كملش من مكان ما وقفنا، فحفظت اللي نزل " +
+                        "وما بدأتش من الصفر. دوس تحميل تاني."
                 )
             }
             if (!append) existing = 0L

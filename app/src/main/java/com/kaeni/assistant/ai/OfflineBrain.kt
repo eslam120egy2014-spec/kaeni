@@ -1,4 +1,5 @@
 package com.kaeni.assistant.ai
+import com.kaeni.assistant.data.ModelVault
 
 import android.app.ActivityManager
 import android.content.Context
@@ -47,8 +48,9 @@ import java.util.Locale
  * weaker than the free online brains — Egyptian dialect is
  * approximate and sometimes formal or broken, reasoning is shallow,
  * and it can state wrong things confidently. That is why routing
- * sends only short everyday talk here and keeps hard questions on
- * the free online keys. Download is ≈547 MB once (Wi-Fi strongly
+ * Qwen is out of the default path since 0.14.4: with any key
+ * or MasryGPT downloaded it never answers (its file is kept);
+ * it only speaks as the sole brain (no key, no MasryGPT). Download is ≈547 MB once (Wi-Fi strongly
  * recommended), stored in private app storage, verified by
  * SHA-256, deletable from Settings. Inference needs roughly
  * 1–1.5 GB of free RAM while answering and a 64-bit (arm64) phone;
@@ -156,6 +158,24 @@ object OfflineBrain {
     suspend fun download(
         context: Context,
         onProgress: (Float) -> Unit
+    ): Result<Unit> = try {
+        ModelVault.withSingleDownload {
+            // External vault first: a reinstall restores locally,
+            // zero network, instead of re-downloading.
+            ModelVault.importOne(context, ModelVault.spec("small"))
+            val result = downloadInternal(context, onProgress)
+            if (result.isSuccess) {
+                ModelVault.exportOne(context, ModelVault.spec("small"))
+            }
+            result
+        }
+    } catch (e: IllegalStateException) {
+        Result.failure(e)
+    }
+
+    private suspend fun downloadInternal(
+        context: Context,
+        onProgress: (Float) -> Unit
     ): Result<Unit> {
         // Capture before queueing on the mutex: a delete pressed
         // while this download waits must still abort it.
@@ -241,6 +261,19 @@ object OfflineBrain {
                     return@withContext Result.failure(
                         IllegalStateException(
                             "السيرفر رد بـ $code، جرب تاني على واي فاي ثابت."
+                        )
+                    )
+                }
+                if (ModelVault.rangeDecision(existing, code) ==
+                    ModelVault.RangeDecision.KEEP_PART_AND_FAIL
+                ) {
+                    // Server ignored the resume: keep the partial
+                    // bytes instead of truncating and re-downloading
+                    // everything from zero.
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "السيرفر ما كملش من مكان ما وقفنا، فحفظت اللي نزل " +
+                                "وما بدأتش من الصفر. دوس تحميل تاني."
                         )
                     )
                 }
