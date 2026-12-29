@@ -40,8 +40,13 @@ import com.kaeni.assistant.actions.PhoneActionExecutor
 import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.AiResult
 import com.kaeni.assistant.ai.LocalReplies
+import com.kaeni.assistant.ai.OfflineBrain
 import com.kaeni.assistant.voice.OfflineEgyptianVoice
+import com.kaeni.assistant.data.AssistantPrefs
+import com.kaeni.assistant.data.HabitStore
 import com.kaeni.assistant.data.KaeniStateHolder
+import com.kaeni.assistant.data.MemoryStore
+import com.kaeni.assistant.data.ReminderStore
 import com.kaeni.assistant.data.SettingsRepository
 import com.kaeni.assistant.model.ChatMessage
 import com.kaeni.assistant.model.KaeniSettings
@@ -59,6 +64,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
 import java.util.UUID
 
@@ -146,6 +153,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private var deskRelaunchSuppressedUntilMs = 0L
     private var deskRelaunchRunnable: Runnable? = null
 
+    // Morning greeting / internal reminders / offline brain state.
+    private var morningGreetingRunnable: Runnable? = null
+    private var awaitingMorningAnswerUntilMs = 0L
+    private var pendingAfterSpeech: (() -> Unit)? = null
+    private var offlineBrainDownloadJob: Job? = null
+
     /**
      * Why the face never appeared over the lock before: showWhenLocked /
      * turnScreenOn only apply when the activity is already in front or
@@ -166,6 +179,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             if (isDestroyed) return
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    HabitStore.recordScreenOff()
+                    morningGreetingRunnable?.let { mainHandler.removeCallbacks(it) }
+                    morningGreetingRunnable = null
                     val s = settingsRepo.settings.value
                     if (s.deskModeEnabled && s.serviceEnabledByUser) {
                         scheduleDeskRelaunch()
@@ -183,16 +199,32 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                     }
                     syncWakeWordCpuLock()
                 }
-                Intent.ACTION_SCREEN_ON,
-                Intent.ACTION_USER_PRESENT -> {
+                Intent.ACTION_SCREEN_ON -> {
                     syncWakeWordCpuLock()
                     if (KaeniStateHolder.uiState.value.robotState == RobotState.SLEEPING) {
-                        // Drop any half-dead recognizer session first.
                         if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
                             stopRecognitionInternal()
                         }
                         maybeScheduleWakeWord()
                     }
+                    // No lock screen: screen-on after a long sleep is
+                    // the first pickup. With a lock, USER_PRESENT
+                    // below is the real pickup and the once-per-day
+                    // guard prevents a double greeting.
+                    val gapMs = System.currentTimeMillis() - HabitStore.lastScreenOffMs()
+                    maybeScheduleMorningGreeting(gapMs, HabitStore.lastUnlockMs())
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    syncWakeWordCpuLock()
+                    if (KaeniStateHolder.uiState.value.robotState == RobotState.SLEEPING) {
+                        if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
+                            stopRecognitionInternal()
+                        }
+                        maybeScheduleWakeWord()
+                    }
+                    val previousUnlockMs = HabitStore.lastUnlockMs()
+                    val gapMs = HabitStore.recordUnlock()
+                    maybeScheduleMorningGreeting(gapMs, previousUnlockMs)
                 }
             }
         }
@@ -291,9 +323,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 ?.forEach { it.delete() }
         } catch (_: Exception) {
         }
+        AssistantPrefs.init(this)
+        MemoryStore.init(this)
+        HabitStore.init(this)
+        ReminderStore.init(this)
+        ReminderStore.rescheduleAll()
         setupWakeLocks()
         initTts()
         refreshOfflineVoiceStatus()
+        refreshOfflineBrainStatus()
         observeSettings()
         startForegroundSafe()
         KaeniStateHolder.update {
@@ -340,6 +378,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             }
             ACTION_ENROLL_WAKE_WORD -> enrollWakeWordSample(phraseFromIntent(intent))
             ACTION_CLEAR_WAKE_TEMPLATES -> clearWakeTemplates(phraseFromIntent(intent))
+            ACTION_REMINDER -> speakReminder(
+                intent.getStringExtra(EXTRA_REMINDER_TEXT).orEmpty()
+            )
+            ACTION_DOWNLOAD_OFFLINE_BRAIN -> downloadOfflineBrain()
+            ACTION_DELETE_OFFLINE_BRAIN -> deleteOfflineBrain()
+            ACTION_TEST_OFFLINE_BRAIN -> testOfflineBrain()
         }
         return START_STICKY
     }
@@ -396,10 +440,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {
         }
         cancelScheduledRunnables()
+        morningGreetingRunnable?.let { mainHandler.removeCallbacks(it) }
+        morningGreetingRunnable = null
+        pendingAfterSpeech = null
         activeAiJob?.cancel()
         activeTtsJob?.cancel()
+        offlineBrainDownloadJob?.cancel()
         wakeEngine?.stop()
         OfflineEgyptianVoice.close()
+        OfflineBrain.close()
         destroySpeechRecognizer()
         stopMediaPlayer()
         tts?.stop()
@@ -751,7 +800,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             override fun onDone(utteranceId: String?) {
                 mainHandler.post {
                     if (isDestroyed) return@post
-                    scheduleReturnToSleep()
+                    finishSpeech()
                 }
             }
 
@@ -759,14 +808,14 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             override fun onError(utteranceId: String?) {
                 mainHandler.post {
                     if (isDestroyed) return@post
-                    scheduleReturnToSleep()
+                    finishSpeech()
                 }
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
                 mainHandler.post {
                     if (isDestroyed) return@post
-                    scheduleReturnToSleep()
+                    finishSpeech()
                 }
             }
         })
@@ -791,10 +840,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private fun speak(
         text: String,
         isTest: Boolean = false,
-        engineOverride: VoiceEngine? = null
+        engineOverride: VoiceEngine? = null,
+        afterSpeech: (() -> Unit)? = null
     ) {
         val settings = settingsRepo.settings.value
         val engine = engineOverride ?: settings.voiceEngine
+        pendingAfterSpeech = afterSpeech
 
         activeTtsJob?.cancel()
         stopMediaPlayer()
@@ -935,13 +986,13 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 setOnCompletionListener {
                     mainHandler.post {
                         stopMediaPlayer()
-                        if (!isDestroyed) scheduleReturnToSleep()
+                        if (!isDestroyed) finishSpeech()
                     }
                 }
                 setOnErrorListener { _, _, _ ->
                     mainHandler.post {
                         stopMediaPlayer()
-                        if (!isDestroyed) scheduleReturnToSleep()
+                        if (!isDestroyed) finishSpeech()
                     }
                     true
                 }
@@ -950,7 +1001,23 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             mediaPlayer = player
         } catch (_: Exception) {
             stopMediaPlayer()
-            scheduleReturnToSleep(extraDelayMs = 2000L)
+            finishSpeech(extraDelayMs = 2000L)
+        }
+    }
+
+    /** Speech finished: run its follow-up (e.g. listen for the
+     *  morning answer) or return to sleep as before. */
+    private fun finishSpeech(extraDelayMs: Long = 0L) {
+        val callback = pendingAfterSpeech
+        pendingAfterSpeech = null
+        if (callback != null) {
+            if (extraDelayMs > 0L) {
+                mainHandler.postDelayed({ if (!isDestroyed) callback() }, extraDelayMs)
+            } else {
+                callback()
+            }
+        } else {
+            scheduleReturnToSleep(extraDelayMs = extraDelayMs)
         }
     }
 
@@ -971,7 +1038,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         if (!isTtsReady || tts == null) {
             KaeniStateHolder.update { it.copy(lastReplyText = text) }
             setState(RobotState.SPEAKING, "بيتكلم")
-            scheduleReturnToSleep(extraDelayMs = 2600L)
+            finishSpeech(extraDelayMs = 2600L)
             return
         }
         val utteranceId = UUID.randomUUID().toString()
@@ -981,7 +1048,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         setState(RobotState.SPEAKING, "بيتكلم")
         val result = tts?.speak(egyptianizeForDeviceVoice(text), TextToSpeech.QUEUE_FLUSH, params, utteranceId)
         if (result == TextToSpeech.ERROR) {
-            scheduleReturnToSleep(extraDelayMs = 2200L)
+            finishSpeech(extraDelayMs = 2200L)
         }
     }
 
@@ -1022,6 +1089,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             acquireInteractionWakeLock()
             wakeEngine?.stop()
             cancelScheduledRunnables()
+            pendingAfterSpeech = null
             activeAiJob?.cancel()
             activeTtsJob?.cancel()
             stopRecognitionInternal()
@@ -1030,6 +1098,273 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 it.copy(lastUserText = "اختبار الصوت", lastReplyText = sample, errorMessage = "")
             }
             speak(sample, isTest = true, engineOverride = engineOverride)
+        }
+    }
+
+    // ---- Morning greeting + internal reminders + offline brain ----
+
+    /**
+     * Decide whether this pickup is "he just woke up": inside the
+     * morning window he set, not greeted yet today, and either the
+     * screen was off for a long sleep or this is the first unlock
+     * of the window after a real gap. Outside the window (night
+     * pickup, wrong time) Kaeni stays silent. Once per day, always.
+     */
+    private fun maybeScheduleMorningGreeting(gapMs: Long, previousUnlockMs: Long) {
+        if (isDestroyed) return
+        if (!AssistantPrefs.morningGreetingEnabled) return
+        if (!settingsRepo.settings.value.serviceEnabledByUser) return
+        val now = System.currentTimeMillis()
+        val cal = Calendar.getInstance().apply { timeInMillis = now }
+        val minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val start = AssistantPrefs.morningStartMinute
+        val end = AssistantPrefs.morningEndMinute
+        val inWindow = if (start <= end) {
+            minuteOfDay in start..end
+        } else {
+            minuteOfDay >= start || minuteOfDay <= end
+        }
+        if (!inWindow) return
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
+        if (AssistantPrefs.lastMorningGreetingDate == today) return
+
+        val minSleepMs = AssistantPrefs.morningMinSleepMinutes * 60_000L
+        val longSleep = gapMs >= minSleepMs
+        val windowStartMs = Calendar.getInstance().apply {
+            timeInMillis = now
+            set(Calendar.HOUR_OF_DAY, start / 60)
+            set(Calendar.MINUTE, start % 60)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (timeInMillis > now) add(Calendar.DAY_OF_YEAR, -1)
+        }.timeInMillis
+        val firstUnlockInWindow = previousUnlockMs < windowStartMs &&
+            now - previousUnlockMs >= FIRST_UNLOCK_MIN_GAP_MS
+        if (!longSleep && !firstUnlockInWindow) return
+        if (KaeniStateHolder.uiState.value.robotState != RobotState.SLEEPING) return
+        if (isMicBusyForCallOrRecording()) return
+
+        morningGreetingRunnable?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            morningGreetingRunnable = null
+            speakMorningGreeting(today)
+        }
+        morningGreetingRunnable = runnable
+        // Let him actually pick the phone up and settle first.
+        mainHandler.postDelayed(runnable, MORNING_GREETING_DELAY_MS)
+    }
+
+    private fun speakMorningGreeting(today: String) {
+        if (isDestroyed) return
+        if (!AssistantPrefs.morningGreetingEnabled) return
+        if (AssistantPrefs.lastMorningGreetingDate == today) return
+        if (!powerManager.isInteractive) return
+        if (KaeniStateHolder.uiState.value.robotState != RobotState.SLEEPING) return
+        if (isMicBusyForCallOrRecording()) return
+
+        AssistantPrefs.lastMorningGreetingDate = today
+        val name = MemoryStore.userName().ifBlank { "عمو إسلام" }
+        val usualWake = HabitStore.usualWakeMinute()
+        val nowMinute = Calendar.getInstance().let {
+            it.get(Calendar.HOUR_OF_DAY) * 60 + it.get(Calendar.MINUTE)
+        }
+        val wakeNote = if (usualWake != null &&
+            kotlin.math.abs(nowMinute - usualWake) <= 30
+        ) {
+            " صحيت في معادك المعتاد."
+        } else {
+            ""
+        }
+
+        val todayItems = mutableListOf<String>()
+        ReminderStore.dueToday().take(3).forEach { reminder ->
+            val cal = Calendar.getInstance().apply { timeInMillis = reminder.triggerAtMs }
+            val hour24 = cal.get(Calendar.HOUR_OF_DAY)
+            val hour12 = when {
+                hour24 == 0 -> 12
+                hour24 > 12 -> hour24 - 12
+                else -> hour24
+            }
+            val minute = cal.get(Calendar.MINUTE)
+            val minuteLabel = when (minute) {
+                0 -> ""
+                15 -> " وربع"
+                30 -> " ونص"
+                45 -> " إلا ربع"
+                else -> " و$minute"
+            }
+            todayItems.add("${reminder.text} الساعة $hour12$minuteLabel")
+        }
+        if (todayItems.size < 3) {
+            val weekday = SimpleDateFormat("EEEE", Locale("ar", "EG"))
+                .format(System.currentTimeMillis())
+            MemoryStore.facts().filter { fact ->
+                val t = fact.text
+                (t.contains("معاد") || t.contains("موعد") || t.contains("ميعاد")) &&
+                    (t.contains("النهاردة") || t.contains("النهارده") ||
+                        t.contains("اليوم") || t.contains(weekday))
+            }.takeLast(3 - todayItems.size).forEach { todayItems.add(it.text.trimEnd('.')) }
+        }
+
+        val todayLabel = SimpleDateFormat("EEEE d MMMM", Locale("ar", "EG"))
+            .format(System.currentTimeMillis())
+        val plan = if (todayItems.isEmpty()) {
+            "مش محفوظ عندي مواعيد للنهاردة."
+        } else {
+            "اللي عندك النهارده: " + todayItems.joinToString("، و") + "."
+        }
+        val greeting = "صباح الفل يا $name.$wakeNote النهارده $todayLabel. " +
+            "$plan يومك عامل إيه النهارده؟ عندك إيه وعايزني أفتكر إيه؟"
+
+        cancelScheduledRunnables()
+        wakeEngine?.stop()
+        stopRecognitionInternal()
+        acquireInteractionWakeLock()
+        KaeniStateHolder.update {
+            it.copy(
+                lastUserText = "تحية الصبح",
+                lastReplyText = greeting,
+                partialTranscript = "",
+                errorMessage = "",
+                isWakeListening = false
+            )
+        }
+        speak(greeting, afterSpeech = {
+            // His answer is saved to memory by processUserUtterance.
+            awaitingMorningAnswerUntilMs =
+                System.currentTimeMillis() + MORNING_ANSWER_WINDOW_MS
+            wakeAndListen()
+        })
+    }
+
+    /** Speak one internal reminder at its time. */
+    private fun speakReminder(text: String) {
+        if (text.isBlank() || isDestroyed) return
+        mainHandler.post {
+            if (isDestroyed) return@post
+            if (!settingsRepo.settings.value.serviceEnabledByUser) return@post
+            cancelScheduledRunnables()
+            pendingAfterSpeech = null
+            wakeEngine?.stop()
+            activeAiJob?.cancel()
+            stopRecognitionInternal()
+            acquireInteractionWakeLock()
+            if (!powerManager.isInteractive) {
+                // Screen off: bring the face over the lock like a
+                // wake call. Screen on in another app: speak only,
+                // do not steal the screen for a reminder.
+                wakeScreenIfLocked()
+            }
+            val name = MemoryStore.userName().ifBlank { "عمو إسلام" }
+            val spoken = "تذكير يا $name: $text."
+            KaeniStateHolder.update {
+                it.copy(
+                    lastUserText = "تذكير داخلي",
+                    lastReplyText = spoken,
+                    partialTranscript = "",
+                    errorMessage = "",
+                    isWakeListening = false
+                )
+            }
+            speak(spoken)
+        }
+    }
+
+    private fun refreshOfflineBrainStatus(message: String = "") {
+        KaeniStateHolder.update {
+            it.copy(
+                offlineBrainDownloaded = OfflineBrain.isDownloaded(this),
+                offlineBrainMessage = message
+            )
+        }
+    }
+
+    private fun downloadOfflineBrain() {
+        if (offlineBrainDownloadJob?.isActive == true) return
+        if (OfflineBrain.isDownloaded(this)) {
+            refreshOfflineBrainStatus("المخ الأوفلاين موجود أصلاً على الموبايل.")
+            return
+        }
+        if (!OfflineBrain.deviceCanRun(this)) {
+            refreshOfflineBrainStatus(
+                "الموبايل ده مش هيشغل المخ الأوفلاين بمعقولية، فمش هنزّل " +
+                    "${OfflineBrain.MODEL_SIZE_LABEL} على الفاضي."
+            )
+            return
+        }
+        KaeniStateHolder.update {
+            it.copy(
+                offlineBrainDownloading = true,
+                offlineBrainProgress = 0f,
+                offlineBrainMessage =
+                    "بينزّل المخ الأوفلاين ${OfflineBrain.MODEL_DISPLAY_NAME} " +
+                        "(${OfflineBrain.MODEL_SIZE_LABEL} مرة واحدة، الأحسن واي فاي)…"
+            )
+        }
+        offlineBrainDownloadJob = serviceScope.launch {
+            val result = OfflineBrain.download(this@KaeniService) { progress ->
+                KaeniStateHolder.update { it.copy(offlineBrainProgress = progress) }
+            }
+            KaeniStateHolder.update {
+                it.copy(offlineBrainDownloading = false, offlineBrainProgress = 0f)
+            }
+            if (result.isSuccess) {
+                refreshOfflineBrainStatus(
+                    "نزل واتأكد منه. الكلام اليومي هيترد عليه من الموبايل " +
+                        "من غير مفاتيح، والأسئلة الصعبة لسه على المفاتيح المجانية. " +
+                        "مصري المخ الصغير أضعف من الأونلاين، دي الحقيقة."
+                )
+            } else {
+                refreshOfflineBrainStatus(
+                    result.exceptionOrNull()?.localizedMessage
+                        ?: "التحميل فشل، جرب تاني على واي فاي ثابت."
+                )
+            }
+        }
+    }
+
+    private fun deleteOfflineBrain() {
+        offlineBrainDownloadJob?.cancel()
+        serviceScope.launch {
+            OfflineBrain.deleteModel(this@KaeniService)
+            refreshOfflineBrainStatus(
+                "اتمسح المخ الأوفلاين من الموبايل، والكلام كله رجع للمفاتيح المجانية."
+            )
+        }
+    }
+
+    private fun testOfflineBrain() {
+        if (!OfflineBrain.isDownloaded(this)) {
+            refreshOfflineBrainStatus(
+                "المخ الأوفلاين لسه ما اتحملش. حمّله الأول (${OfflineBrain.MODEL_SIZE_LABEL})."
+            )
+            return
+        }
+        cancelScheduledRunnables()
+        wakeEngine?.stop()
+        stopRecognitionInternal()
+        acquireInteractionWakeLock()
+        setState(RobotState.THINKING, "بيفكر على الموبايل")
+        activeAiJob?.cancel()
+        activeAiJob = serviceScope.launch {
+            val reply = OfflineBrain.ask(
+                this@KaeniService,
+                emptyList(),
+                "قول صباح الفل بالعامية المصرية في جملة قصيرة وقولي إنت مين."
+            )
+            if (isDestroyed) return@launch
+            if (reply.isNullOrBlank()) {
+                refreshOfflineBrainStatus(
+                    "المخ الأوفلاين معرفش يرد في الاختبار، فالكلام هيفضل على المفاتيح المجانية."
+                )
+                showError("المخ الأوفلاين معرفش يرد دلوقتي.")
+            } else {
+                refreshOfflineBrainStatus("المخ الأوفلاين شغال ورد من الموبايل نفسه.")
+                KaeniStateHolder.update {
+                    it.copy(lastUserText = "اختبار المخ الأوفلاين", lastReplyText = reply)
+                }
+                speak(reply)
+            }
         }
     }
 
@@ -1057,6 +1392,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             }
 
             cancelScheduledRunnables()
+            pendingAfterSpeech = null
             wakeEngine?.stop()
             activeAiJob?.cancel()
             activeTtsJob?.cancel()
@@ -1082,6 +1418,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         mainHandler.post {
             if (isDestroyed) return@post
             cancelScheduledRunnables()
+            pendingAfterSpeech = null
+            awaitingMorningAnswerUntilMs = 0L
             activeAiJob?.cancel()
             activeTtsJob?.cancel()
             stopMediaPlayer()
@@ -1566,6 +1904,37 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
         val settings = settingsRepo.settings.value
 
+        // Morning-greeting answer: what he says about his day is
+        // saved to on-device memory, unless it is an actual command
+        // («عندي معاد…»، «فكرني…») which keeps its normal path.
+        if (now < awaitingMorningAnswerUntilMs) {
+            awaitingMorningAnswerUntilMs = 0L
+            val normalizedAnswer = normalizeArabic(userText)
+            val commandLike = listOf(
+                "افتكر", "عندي معاد", "عندي موعد", "فكرني", "ذكرني",
+                "ابعت", "شغل", "افتح", "صحيني", "اعمل منبه", "امسح",
+                "اقرا الاشعارات", "اسمي", "ناديني"
+            ).any { normalizedAnswer.startsWith(it) }
+            if (!commandLike) {
+                val negative = normalizedAnswer in listOf(
+                    "مفيش", "لا", "تمام", "عادي", "مش عايز", "سيبك",
+                    "مفيش حاجه", "يوم عادي"
+                )
+                val reply = if (negative) {
+                    "تمام يا صاحبي، يومك يعدي على خير. ناديني وقت ما تحتاجني."
+                } else {
+                    val dayLabel = SimpleDateFormat("EEEE d MMMM", Locale("ar", "EG"))
+                        .format(now)
+                    MemoryStore.remember("خطة يوم $dayLabel: ${userText.trim()}")
+                    "حفظت كلامك عن يومك عندي يا صاحبي. لو عايز تذكير بحاجة " +
+                        "قولي «فكرني» وبعدها الوقت والحاجة."
+                }
+                KaeniStateHolder.update { it.copy(lastReplyText = reply) }
+                speak(reply)
+                return
+            }
+        }
+
         // Zero-cost first: everyday talk is answered on-device
         // instantly, without touching any API quota. Local exchanges
         // are NOT added to conversation history: they only inflated
@@ -1585,33 +1954,90 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             return
         }
 
+        // Habit learning: a question he keeps asking gets a ready
+        // reply from the third time, with no brain and no key.
+        // Time-sensitive questions never reuse an old answer.
+        HabitStore.recordQuestion(userText, now)
+        val readyReply = HabitStore.readyReply(userText, now)
+        if (readyReply != null) {
+            KaeniStateHolder.update { it.copy(lastReplyText = readyReply) }
+            speak(readyReply)
+            return
+        }
+
         setState(RobotState.THINKING, "بيفكر")
 
         val historySnapshot = conversationHistory.toList()
+        val offlineReady = AssistantPrefs.offlineBrainEnabled &&
+            OfflineBrain.isDownloaded(this)
+        val hardQuestion = OfflineBrain.isHardQuestion(userText)
 
         activeAiJob?.cancel()
         activeAiJob = serviceScope.launch {
-            when (val result = AiClient.ask(settings, historySnapshot, userText)) {
-                is AiResult.Success -> {
-                    conversationHistory.addLast(ChatMessage("user", userText))
-                    conversationHistory.addLast(ChatMessage("assistant", result.reply))
-                    while (conversationHistory.size > MAX_HISTORY_MESSAGES) {
-                        conversationHistory.removeFirst()
+            var reply: String? = null
+            var action: PhoneAction? = null
+
+            // Everyday talk: small offline brain first, zero keys.
+            // Hard questions: free online brains first, because the
+            // 0.5B on-device model is honestly much weaker there.
+            if (offlineReady && !hardQuestion) {
+                reply = OfflineBrain.ask(
+                    this@KaeniService, historySnapshot, userText
+                )
+            }
+            if (reply == null) {
+                when (
+                    val result = AiClient.ask(
+                        settings, historySnapshot, userText,
+                        reportErrors = offlineReady
+                    )
+                ) {
+                    is AiResult.Success -> {
+                        reply = result.reply
+                        action = result.action
                     }
-                    KaeniStateHolder.update { it.copy(lastReplyText = result.reply) }
-                    speak(result.reply)
-                    val action = result.action
-                    if (action != null) {
-                        mainHandler.postDelayed({
-                            if (isDestroyed) return@postDelayed
-                            executePendingAction(action)
-                        }, 1100L)
+                    is AiResult.Error -> {
+                        // Online failed (limit / no key / no net):
+                        // the offline brain still gets its chance.
+                        if (offlineReady) {
+                            reply = OfflineBrain.ask(
+                                this@KaeniService, historySnapshot, userText
+                            )
+                        }
+                        if (reply == null) {
+                            val message = when {
+                                result.userMessage.contains("429") ||
+                                    result.userMessage.contains("حد") ->
+                                    "أنا تعبت شوية وخلصت طاقتي النهاردة يا صاحبي، جربني بعد شوية."
+                                offlineReady ->
+                                    "دماغي مش راضية تشتغل دلوقتي يا صاحبي، جربني كمان شوية."
+                                else -> result.userMessage
+                            }
+                            KaeniStateHolder.update {
+                                it.copy(lastReplyText = message)
+                            }
+                            showError(message, autoSleepMs = 4500L)
+                            return@launch
+                        }
                     }
                 }
-                is AiResult.Error -> {
-                    KaeniStateHolder.update { it.copy(lastReplyText = result.userMessage) }
-                    showError(result.userMessage, autoSleepMs = 4500L)
-                }
+            }
+
+            val finalReply = reply ?: return@launch
+            conversationHistory.addLast(ChatMessage("user", userText))
+            conversationHistory.addLast(ChatMessage("assistant", finalReply))
+            while (conversationHistory.size > MAX_HISTORY_MESSAGES) {
+                conversationHistory.removeFirst()
+            }
+            HabitStore.recordReply(userText, finalReply)
+            KaeniStateHolder.update { it.copy(lastReplyText = finalReply) }
+            speak(finalReply)
+            val pendingAction = action
+            if (pendingAction != null) {
+                mainHandler.postDelayed({
+                    if (isDestroyed) return@postDelayed
+                    executePendingAction(pendingAction)
+                }, 1100L)
             }
         }
     }
@@ -1675,6 +2101,14 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_ENROLL_WAKE_WORD = "com.kaeni.assistant.action.ENROLL_WAKE_WORD"
         const val ACTION_CLEAR_WAKE_TEMPLATES = "com.kaeni.assistant.action.CLEAR_WAKE_TEMPLATES"
         const val EXTRA_WAKE_PHRASE = "com.kaeni.assistant.extra.WAKE_PHRASE"
+        const val ACTION_REMINDER = "com.kaeni.assistant.action.REMINDER"
+        const val EXTRA_REMINDER_TEXT = "com.kaeni.assistant.extra.REMINDER_TEXT"
+        const val ACTION_DOWNLOAD_OFFLINE_BRAIN =
+            "com.kaeni.assistant.action.DOWNLOAD_OFFLINE_BRAIN"
+        const val ACTION_DELETE_OFFLINE_BRAIN =
+            "com.kaeni.assistant.action.DELETE_OFFLINE_BRAIN"
+        const val ACTION_TEST_OFFLINE_BRAIN =
+            "com.kaeni.assistant.action.TEST_OFFLINE_BRAIN"
 
         private const val NOTIFICATION_ID = 1001
         // Desk mode: brief pause so the Power press finishes, then the
@@ -1687,6 +2121,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         private const val DUPLICATE_UTTERANCE_MS = 5_000L
         private const val MIC_BUSY_RECHECK_MS = 5_000L
         private const val CONVERSATION_RESET_MS = 3 * 60 * 1000L
+        private const val MORNING_GREETING_DELAY_MS = 1_200L
+        private const val MORNING_ANSWER_WINDOW_MS = 2 * 60 * 1000L
+        private const val FIRST_UNLOCK_MIN_GAP_MS = 45 * 60 * 1000L
 
         fun sendAction(
             context: Context,

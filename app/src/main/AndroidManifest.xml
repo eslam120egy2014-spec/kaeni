@@ -24,6 +24,14 @@
          Granted by the user from Kaeni's settings, WhatsApp section;
          contacts never leave the phone. -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <!-- Internal reminders only: Kaeni speaking a reminder at its
+         time («فكرني بكرة الساعة خمسة»). The wake-up alarm stays
+         the phone's own alarm app, which is more reliable. On
+         Android 12+ the exact grant is user-approved from Kaeni's
+         settings; without it reminders may arrive minutes late. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- Re-arm internal reminders after reboot / app update. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-feature
         android:name="android.hardware.microphone"
@@ -114,6 +122,18 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- Internal reminder delivery + re-arm after boot/update.
+             Explicit PendingIntents only, never exported. -->
+        <receiver
+            android:name=".service.ReminderReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
     </application>
 

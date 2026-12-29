@@ -99,6 +99,9 @@ object AiClient {
         return targets.distinctBy { it.baseUrl.trimEnd('/') + "|" + it.apiKey }
     }
 
+    /** True when at least one online brain key is entered. */
+    fun hasAnyKey(settings: KaeniSettings): Boolean = brainChain(settings).isNotEmpty()
+
     suspend fun ask(
         settings: KaeniSettings,
         history: List<ChatMessage>,

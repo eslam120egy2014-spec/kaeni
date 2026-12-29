@@ -2,6 +2,8 @@ package com.kaeni.assistant.ui.screens
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,6 +28,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -52,10 +55,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import com.kaeni.assistant.actions.ContactsHelper
+import com.kaeni.assistant.ai.OfflineBrain
 import com.kaeni.assistant.data.AssistantPrefs
+import com.kaeni.assistant.data.HabitStore
 import com.kaeni.assistant.data.MemoryStore
 import com.kaeni.assistant.data.NotificationInbox
+import com.kaeni.assistant.data.ReminderStore
 import com.kaeni.assistant.home.HomeAssistantClient
+import com.kaeni.assistant.model.KaeniUiState
+import com.kaeni.assistant.service.KaeniService
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.kaeni.assistant.ui.theme.BorderSubtle
 import com.kaeni.assistant.ui.theme.ErrorAmber
 import com.kaeni.assistant.ui.theme.SurfaceDark
@@ -74,7 +85,10 @@ import kotlinx.coroutines.withContext
  * brain/voice settings.
  */
 @Composable
-fun AssistantSettingsCards(accentColor: Color) {
+fun AssistantSettingsCards(accentColor: Color, uiState: KaeniUiState) {
+    MorningGreetingCard(accentColor)
+    HabitsCard(accentColor)
+    OfflineBrainCard(accentColor, uiState)
     MemoryCard(accentColor)
     WhatsAppCard(accentColor)
     NotificationsCard(accentColor)
@@ -402,6 +416,370 @@ private fun SmartHomeCard(accentColor: Color) {
             )
         }
     }
+}
+
+@Composable
+private fun MorningGreetingCard(accentColor: Color) {
+    val context = LocalContext.current
+    var enabled by remember { mutableStateOf(AssistantPrefs.morningGreetingEnabled) }
+    var startMinute by remember { mutableStateOf(AssistantPrefs.morningStartMinute) }
+    var endMinute by remember { mutableStateOf(AssistantPrefs.morningEndMinute) }
+    var minSleep by remember { mutableStateOf(AssistantPrefs.morningMinSleepMinutes) }
+    var reminders by remember { mutableStateOf(ReminderStore.reminders()) }
+    LaunchedEffect(Unit) { reminders = ReminderStore.reminders() }
+    val exactAllowed = ReminderStore.canScheduleExact(context)
+
+    AssistantCard(title = "تحية الصبح والتذكيرات الداخلية") {
+        Text(
+            text = "أول ما تصحى وتمسك الموبايل في نافذة الصبح، كائني يكلمك بصوته: " +
+                "يقولك عندك إيه النهارده من ذاكرته وتذكيراته، ويسألك عن يومك، " +
+                "واللي تقوله يتحفظ في الذاكرة. مرة واحدة في اليوم بس، " +
+                "ولو فتحت الموبايل بالليل أو بره النافذة مش هيزعجك.",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        AssistantSwitchRow(
+            label = "تحية الصبح شغالة",
+            checked = enabled,
+            accentColor = accentColor
+        ) {
+            enabled = it
+            AssistantPrefs.morningGreetingEnabled = it
+        }
+        MinuteStepper(
+            label = "النافذة تبدأ",
+            minuteOfDay = startMinute,
+            accentColor = accentColor
+        ) {
+            startMinute = it
+            AssistantPrefs.morningStartMinute = it
+        }
+        MinuteStepper(
+            label = "النافذة تخلص",
+            minuteOfDay = endMinute,
+            accentColor = accentColor
+        ) {
+            endMinute = it
+            AssistantPrefs.morningEndMinute = it
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "أقل نوم قبل التحية: ${minSleep / 60} ساعة" +
+                    if (minSleep % 60 == 30) " ونص" else "",
+                color = TextPrimary, fontSize = 13.sp,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = {
+                minSleep = (minSleep - 30).coerceAtLeast(30)
+                AssistantPrefs.morningMinSleepMinutes = minSleep
+            }) { Text(text = "−", color = accentColor, fontSize = 18.sp) }
+            TextButton(onClick = {
+                minSleep = (minSleep + 30).coerceAtMost(720)
+                AssistantPrefs.morningMinSleepMinutes = minSleep
+            }) { Text(text = "+", color = accentColor, fontSize = 18.sp) }
+        }
+        Text(
+            text = "التذكيرات الداخلية دي بتاعة كائني نفسه: قوله «فكرني بكرة الساعة خمسة " +
+                "بمعاد الدكتور» أو «فكرني بعد ساعة أشرب مية» فيكلمك في معادها. " +
+                "منبه الصحيان الأساسي يفضل منبه الموبايل لأنه أضمن، وكائني بيظبطهولك " +
+                "بصوتك زي ما هو: «صحيني الساعة سبعة».",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PermissionRow(
+                granted = exactAllowed,
+                grantedText = "التذكيرات هتيجي في معادها بالدقيقة",
+                requestText = "اسمح بالتذكيرات الدقيقة (من غيرها ممكن تتأخر دقايق)",
+                accentColor = accentColor
+            ) {
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                    )
+                }
+            }
+        }
+        if (reminders.isEmpty()) {
+            Text(
+                text = "مفيش تذكيرات داخلية جاية.",
+                color = TextSecondary, fontSize = 13.sp
+            )
+        } else {
+            val format = SimpleDateFormat("EEEE d MMMM، h:mm a", Locale("ar", "EG"))
+            reminders.forEach { reminder ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "• ${reminder.text}\n  ${format.format(Date(reminder.triggerAtMs))}",
+                        color = TextPrimary, fontSize = 13.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = {
+                        ReminderStore.remove(reminder.id)
+                        reminders = ReminderStore.reminders()
+                    }) {
+                        Text(text = "امسح", color = ErrorAmber, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HabitsCard(accentColor: Color) {
+    var enabled by remember { mutableStateOf(AssistantPrefs.habitLearningEnabled) }
+    var usualWake by remember { mutableStateOf(HabitStore.usualWakeMinute()) }
+    var topQuestions by remember { mutableStateOf(HabitStore.topQuestions()) }
+    var cleared by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        usualWake = HabitStore.usualWakeMinute()
+        topQuestions = HabitStore.topQuestions()
+    }
+
+    AssistantCard(title = "يتعلم عاداتك — على الموبايل بس") {
+        Text(
+            text = "الخصوصية بصراحة: كائني بيلاحظ حاجتين بس وبيحفظهم على موبايلك " +
+                "ومبيطلعوش منه أبداً: إمتى بتصحى عادة (أول فتح للموبايل بعد نوم طويل)، " +
+                "وإيه الأسئلة اللي بتكررها وإمتى وآخر رد عليها. مبيتابعش تطبيقاتك " +
+                "ولا مكانك ولا كلامك مع حد. بيستخدم ده في تحية الصبح وفي ردود جاهزة " +
+                "لأسئلتك المتكررة من غير ما يستهلك مفاتيح. الأسئلة اللي إجابتها بتتغير " +
+                "(طقس، أخبار، أسعار، النهارده) عمره ما بيرد عليها من الذاكرة.",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        AssistantSwitchRow(
+            label = "تعلم العادات شغال",
+            checked = enabled,
+            accentColor = accentColor
+        ) {
+            enabled = it
+            AssistantPrefs.habitLearningEnabled = it
+        }
+        val wake = usualWake
+        Text(
+            text = if (wake != null) {
+                "معاد صحيانك المعتاد حوالي ${formatMinuteOfDay(wake)}."
+            } else {
+                "لسه بيتعلم معاد صحيانك (محتاج كام يوم)."
+            },
+            color = TextPrimary, fontSize = 13.sp
+        )
+        if (topQuestions.isEmpty()) {
+            Text(
+                text = "لسه مفيش أسئلة متكررة متسجلة.",
+                color = TextSecondary, fontSize = 13.sp
+            )
+        } else {
+            topQuestions.forEach { question ->
+                Text(
+                    text = "• «${question.question}» — اتسأل ${question.count} مرات" +
+                        (question.usualHour?.let { "، غالباً حوالي الساعة $it" } ?: ""),
+                    color = TextPrimary, fontSize = 13.sp
+                )
+            }
+        }
+        OutlinedButton(
+            onClick = {
+                HabitStore.clearAll()
+                usualWake = null
+                topQuestions = emptyList()
+                cleared = true
+            },
+            modifier = Modifier.fillMaxWidth(),
+            border = androidx.compose.foundation.BorderStroke(
+                1.dp, accentColor.copy(alpha = 0.5f)
+            )
+        ) {
+            Icon(
+                Icons.Rounded.DeleteSweep, contentDescription = null,
+                modifier = Modifier.size(16.dp), tint = accentColor
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = if (cleared) "اتمسحت العادات ✓" else "امسح كل اللي اتعلمه عن عاداتي",
+                color = accentColor, fontSize = 13.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun OfflineBrainCard(accentColor: Color, uiState: KaeniUiState) {
+    val context = LocalContext.current
+    var enabled by remember { mutableStateOf(AssistantPrefs.offlineBrainEnabled) }
+
+    fun sendServiceAction(action: String) {
+        runCatching {
+            context.startService(
+                Intent(context, KaeniService::class.java).setAction(action)
+            )
+        }
+    }
+
+    AssistantCard(title = "المخ الأوفلاين الصغير") {
+        Text(
+            text = "نموذج ${OfflineBrain.MODEL_DISPLAY_NAME} بيتحمل مرة واحدة " +
+                "(${OfflineBrain.MODEL_SIZE_LABEL}) وبيفضل على الموبايل. بعدها الكلام " +
+                "اليومي يترد عليه من الموبايل نفسه من غير مفاتيح ومن غير نت، " +
+                "والمفاتيح المجانية للأسئلة الصعبة بس. الحقيقة: مصري المخ الصغير " +
+                "أضعف وأقرب للفصحى من المخ الأونلاين، وردوده أبسط وممكن يغلط بثقة، " +
+                "وأول رد بياخد ثواني وبياكل رام وهو بيرد. الأحسن تنزّله على واي فاي.",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        AssistantSwitchRow(
+            label = "استخدم المخ الأوفلاين للكلام اليومي",
+            checked = enabled,
+            accentColor = accentColor
+        ) {
+            enabled = it
+            AssistantPrefs.offlineBrainEnabled = it
+        }
+        if (uiState.offlineBrainDownloading) {
+            LinearProgressIndicator(
+                progress = { uiState.offlineBrainProgress.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth(),
+                color = accentColor
+            )
+            Text(
+                text = "بيتحمل… ${(uiState.offlineBrainProgress * 100).toInt()}٪ " +
+                    "(لو وقف، كمل من هنا وهيكمل من مكانه)",
+                color = TextSecondary, fontSize = 12.sp
+            )
+        }
+        if (uiState.offlineBrainMessage.isNotBlank()) {
+            Text(
+                text = uiState.offlineBrainMessage,
+                color = TextPrimary, fontSize = 12.sp, lineHeight = 17.sp
+            )
+        }
+        if (!uiState.offlineBrainDownloaded && !OfflineBrain.isDownloaded(context)) {
+            Button(
+                onClick = { sendServiceAction(KaeniService.ACTION_DOWNLOAD_OFFLINE_BRAIN) },
+                enabled = !uiState.offlineBrainDownloading,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accentColor,
+                    contentColor = SurfaceDark
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "حمّل المخ الأوفلاين (${OfflineBrain.MODEL_SIZE_LABEL})",
+                    fontSize = 13.sp
+                )
+            }
+        } else {
+            Text(
+                text = "المخ الأوفلاين موجود على الموبايل ✓",
+                color = accentColor, fontSize = 13.sp
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { sendServiceAction(KaeniService.ACTION_TEST_OFFLINE_BRAIN) },
+                    modifier = Modifier.weight(1f),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp, accentColor.copy(alpha = 0.5f)
+                    )
+                ) {
+                    Text(text = "جرّبه بصوته", color = accentColor, fontSize = 13.sp)
+                }
+                OutlinedButton(
+                    onClick = { sendServiceAction(KaeniService.ACTION_DELETE_OFFLINE_BRAIN) },
+                    modifier = Modifier.weight(1f),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp, ErrorAmber.copy(alpha = 0.5f)
+                    )
+                ) {
+                    Text(text = "امسحه من الموبايل", color = ErrorAmber, fontSize = 13.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssistantSwitchRow(
+    label: String,
+    checked: Boolean,
+    accentColor: Color,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label, color = TextPrimary, fontSize = 13.sp,
+            modifier = Modifier.weight(1f)
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = SurfaceDark,
+                checkedTrackColor = accentColor,
+                uncheckedThumbColor = TextSecondary,
+                uncheckedTrackColor = SurfaceElevated
+            )
+        )
+    }
+}
+
+@Composable
+private fun MinuteStepper(
+    label: String,
+    minuteOfDay: Int,
+    accentColor: Color,
+    onChange: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "$label: ${formatMinuteOfDay(minuteOfDay)}",
+            color = TextPrimary, fontSize = 13.sp,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = { onChange((minuteOfDay - 30 + 1440) % 1440) }) {
+            Text(text = "−", color = accentColor, fontSize = 18.sp)
+        }
+        TextButton(onClick = { onChange((minuteOfDay + 30) % 1440) }) {
+            Text(text = "+", color = accentColor, fontSize = 18.sp)
+        }
+    }
+}
+
+private fun formatMinuteOfDay(minuteOfDay: Int): String {
+    val hour24 = (minuteOfDay / 60) % 24
+    val minute = minuteOfDay % 60
+    val period = when {
+        hour24 < 5 -> "بالليل"
+        hour24 < 12 -> "الصبح"
+        hour24 < 17 -> "الضهر"
+        hour24 < 20 -> "العصر"
+        else -> "بالليل"
+    }
+    val hour12 = when {
+        hour24 == 0 -> 12
+        hour24 > 12 -> hour24 - 12
+        else -> hour24
+    }
+    val minuteLabel = when (minute) {
+        0 -> ""
+        30 -> " ونص"
+        else -> " و$minute"
+    }
+    return "الساعة $hour12$minuteLabel $period"
 }
 
 @Composable

@@ -4,6 +4,7 @@ import com.kaeni.assistant.actions.PhoneAction
 import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.MemoryStore
 import com.kaeni.assistant.data.NotificationInbox
+import com.kaeni.assistant.data.ReminderStore
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -40,6 +41,11 @@ object LocalReplies {
         // Assistant extras first, all on-device: memory, WhatsApp to a
         // named contact, the Roborock vacuum / smart home, and the
         // notification inbox. None of these burn any API quota.
+        // Internal reminders before memory/timer: «فكرني بكرة
+        // الساعة خمسة بمعاد الدكتور» is a Kaeni reminder, while
+        // «فكرني بمعاد الدكتور» (no time) stays a memory fact and
+        // «فكرني بعد عشر دقايق» (no text) stays a phone timer.
+        reminderReply(rawText, text)?.let { return it }
         memoryReply(rawText, text)?.let { return it }
         whatsappReply(rawText, text)?.let { return it }
         homeReply(text)?.let { return it }
@@ -201,10 +207,19 @@ object LocalReplies {
             text.startsWith("عندي ميعاد")
         ) {
             val fact = stripRawWakePhrase(rawText)
-            return if (MemoryStore.remember(fact)) {
-                LocalReply("حفظت المعاد عندي يا صاحبي: $fact.")
-            } else {
-                LocalReply("المعاد ده محفوظ عندي أصلاً يا صاحبي.")
+            val stored = MemoryStore.remember(fact)
+            // If the appointment carries a parseable future time,
+            // also arm Kaeni's internal reminder for it. The phone
+            // alarm remains the wake-up alarm; this is Kaeni
+            // speaking the reminder at its time.
+            val trigger = parseReminderTrigger(text)
+            val reminder = trigger?.let { ReminderStore.add(fact, it) }
+            return when {
+                reminder != null -> LocalReply(
+                    "حفظت المعاد وهفكرك بيه ${spokenWhen(reminder.triggerAtMs)} يا صاحبي: $fact."
+                )
+                stored -> LocalReply("حفظت المعاد عندي يا صاحبي: $fact.")
+                else -> LocalReply("المعاد ده محفوظ عندي أصلاً يا صاحبي.")
             }
         }
 
@@ -234,6 +249,246 @@ object LocalReplies {
         }
         return null
     }
+
+    /**
+     * Kaeni's internal reminders: «فكرني بعد ساعة أشرب مية»،
+     * «فكرني بكرة الساعة خمسة بمعاد الدكتور»، «تذكيراتي إيه»،
+     * «امسح التذكيرات». Only Kaeni speaking at the reminder's time;
+     * the wake-up alarm stays the phone alarm («صحيني الساعة…»).
+     */
+    private fun reminderReply(rawText: String, text: String): LocalReply? {
+        if (text.contains("تذكيراتي") || text.contains("التذكيرات ايه") ||
+            text.contains("عندي تذكيرات")
+        ) {
+            val upcoming = ReminderStore.reminders()
+                .filter { it.triggerAtMs > System.currentTimeMillis() }
+            return LocalReply(
+                if (upcoming.isEmpty()) {
+                    "مفيش تذكيرات جاية عندي يا صاحبي. قولي «فكرني» وبعدها الوقت والحاجة."
+                } else {
+                    "تذكيراتك الجاية: " + upcoming.take(4).joinToString("، و") {
+                        "${it.text} ${spokenWhen(it.triggerAtMs)}"
+                    } + "."
+                }
+            )
+        }
+        if ((text.contains("امسح التذكيرات") || text.contains("الغي التذكيرات") ||
+                text.contains("إلغي التذكيرات")) && wordsAreFew(text)
+        ) {
+            ReminderStore.clearAll()
+            return LocalReply("مسحت تذكيراتي الداخلية كلها يا صاحبي.")
+        }
+
+        val isReminder = text.startsWith("فكرني") || text.startsWith("ذكرني") ||
+            text.startsWith("نبهني") || text.startsWith("حط تذكير") ||
+            text.startsWith("اعمل تذكير") || text.startsWith("تذكير ")
+        if (!isReminder) return null
+        // «فكرني بمعاد الدكتور» with no time is a memory fact, and
+        // «فكرني بعد عشر دقايق» with no text is a phone timer:
+        // both are handled by their existing paths.
+        val trigger = parseReminderTrigger(text) ?: return null
+        val payload = reminderPayload(rawText)
+        if (payload.isBlank()) return null
+        val reminder = ReminderStore.add(payload, trigger)
+            ?: return LocalReply(
+                "معرفتش أظبط التذكير ده يا صاحبي، قولي الوقت والحاجة بوضوح."
+            )
+        val exactNote = if (ReminderStore.exactAlarmAllowed()) {
+            ""
+        } else {
+            " بس خلي بالك: إذن المنبهات الدقيقة مش مفعّل، فممكن أتأخر دقايق. " +
+                "فعّله من الإعدادات ← تحية الصبح والتذكيرات."
+        }
+        return LocalReply(
+            "حاضر يا صاحبي، هفكرك بـ«${reminder.text}» ${spokenWhen(reminder.triggerAtMs)}.$exactNote"
+        )
+    }
+
+    /** Reminder text with trigger/time phrases stripped, spelling kept. */
+    private fun reminderPayload(rawText: String): String {
+        var payload = stripRawWakePhrase(rawText)
+        val removals = listOf(
+            Regex("""^(فكرني|ذكرني|نبهني|حط تذكير|اعمل تذكير|تذكير)\s*"""),
+            Regex("""بعد\s+(نص ساعة|ربع ساعة|\S+\s+(دقايق|دقيقة|دقيقه|ساعات|ساعة|ساعه|ثواني|ثانية|ثانيه))\s*"""),
+            Regex("""(بكرة|بكره|النهاردة|النهارده|اليوم)\s*"""),
+            Regex("""يوم\s+(السبت|الأحد|الاحد|الاتنين|الاثنين|الثلاثاء|التلات|الأربعاء|الاربعاء|الخميس|الجمعة|الجمعه)\s*"""),
+            Regex("""الساعة\s+\S+(\s+(ونص|وربع|إلا ربع|الا ربع|و\s*\d{1,2}))?\s*"""),
+            Regex("""(بالليل|بليل|الصبح|الضهر|الظهر|العصر|المغرب|العشا|مساءً|مساء|صباحاً|صباحا)\s*""")
+        )
+        for (regex in removals) {
+            payload = regex.replace(payload, " ")
+        }
+        return payload
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .replace(Regex("^ب(?=معاد|موعد|ميعاد)"), "")
+            .removePrefix("إن ")
+            .removePrefix("ان ")
+            .replace(Regex("[؟?!.،,؛:]+$"), "")
+            .trim()
+    }
+
+    /**
+     * Parse a future trigger from normalized text: «بعد ساعة»,
+     * «بعد عشر دقايق», «بكرة الساعة خمسة», «النهاردة الساعة تسعة
+     * بالليل», «يوم الخميس الساعة اتنين». Null when no usable
+     * future time is present.
+     */
+    private fun parseReminderTrigger(text: String): Long? {
+        val now = System.currentTimeMillis()
+
+        // Relative: «فكرني بعد …»
+        if (text.contains("بعد")) {
+            val seconds = when {
+                text.contains("نص ساعه") -> 30 * 60
+                text.contains("ربع ساعه") -> 15 * 60
+                else -> {
+                    // «بعد ساعة» / «بعد دقيقة» with no number means one.
+                    val amount = extractNumber(text.substringAfter("بعد")) ?: 1
+                    when {
+                        text.contains("ثانيه") || text.contains("ثواني") -> amount
+                        text.contains("دقيقه") || text.contains("دقايق") -> amount * 60
+                        text.contains("ساعه") || text.contains("ساعات") -> amount * 3600
+                        else -> null
+                    }
+                }
+            }
+            if (seconds != null && seconds > 0) return now + seconds * 1000L
+        }
+
+        // Clock time, optionally tomorrow / a named weekday.
+        val hour = extractHour(text) ?: return null
+        var minute = when {
+            text.contains("ونص") -> 30
+            text.contains("وربع") -> 15
+            text.contains("الا ربع") -> 45
+            else -> extractMinuteAfterHour(text) ?: 0
+        }
+        var adjustedHour = hour
+        if (text.contains("الا ربع")) adjustedHour -= 1
+        if (adjustedHour < 0) adjustedHour += 24
+        val evening = text.contains("بالليل") || text.contains("بليل") ||
+            text.contains("مساء") || text.contains("المغرب") ||
+            text.contains("العشا") || text.contains("العصر")
+        val morning = text.contains("الصبح") || text.contains("صباحا") ||
+            text.contains("الفجر")
+        val tomorrow = text.contains("بكره")
+        val weekday = WEEKDAYS.entries.firstOrNull { text.contains("يوم ${it.key}") }?.value
+
+        fun candidate(dayOffset: Int, hour24: Int): Long {
+            val cal = Calendar.getInstance().apply {
+                timeInMillis = now
+                add(Calendar.DAY_OF_YEAR, dayOffset)
+                set(Calendar.HOUR_OF_DAY, hour24)
+                set(Calendar.MINUTE, minute)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            return cal.timeInMillis
+        }
+
+        val hourOptions = when {
+            evening && adjustedHour in 1..11 -> listOf(adjustedHour + 12)
+            morning -> listOf(adjustedHour % 12)
+            adjustedHour >= 13 -> listOf(adjustedHour)
+            adjustedHour == 12 -> listOf(12)
+            // No period said: try both readings, nearest future wins
+            // (for tomorrow, small hours read as afternoon first).
+            tomorrow && adjustedHour in 1..7 ->
+                listOf(adjustedHour + 12, adjustedHour)
+            else -> listOf(adjustedHour, adjustedHour + 12)
+        }
+
+        val dayOffsets = when {
+            weekday != null -> {
+                val today = Calendar.getInstance().get(Calendar.DAY_OF_WEEK)
+                var offset = (weekday - today + 7) % 7
+                if (offset == 0) offset = 7
+                listOf(offset)
+            }
+            tomorrow -> listOf(1)
+            else -> listOf(0, 1)
+        }
+
+        val candidates = dayOffsets.flatMap { offset ->
+            hourOptions.map { candidate(offset, it) }
+        }.filter { it > now + 30_000L }
+        return when {
+            candidates.isEmpty() -> null
+            weekday != null || tomorrow -> candidates.first()
+            else -> candidates.min()
+        }
+    }
+
+    private fun extractHour(text: String): Int? {
+        Regex("""الساعه\s*(\d{1,2})""").find(text)?.groupValues?.get(1)
+            ?.toIntOrNull()?.let { if (it in 0..23) return it }
+        val afterClock = text.substringAfter("الساعه", "")
+        if (afterClock.isNotBlank()) {
+            extractNumber(afterClock)?.let { if (it in 0..23) return it }
+        }
+        // «بكرة خمسة» / «النهاردة تسعة» without the word الساعة.
+        if (text.contains("بكره") || text.contains("النهارده")) {
+            extractNumber(text)?.let { if (it in 0..23) return it }
+        }
+        return null
+    }
+
+    /** «بكرة الساعة خمسة العصر» style spoken trigger. */
+    private fun spokenWhen(triggerAtMs: Long): String {
+        val cal = Calendar.getInstance().apply { timeInMillis = triggerAtMs }
+        val today = Calendar.getInstance()
+        val tomorrow = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
+        val dayLabel = when {
+            sameDay(cal, today) -> "النهاردة"
+            sameDay(cal, tomorrow) -> "بكرة"
+            else -> SimpleDateFormat("EEEE d MMMM", Locale("ar", "EG"))
+                .format(cal.time)
+        }
+        val hour24 = cal.get(Calendar.HOUR_OF_DAY)
+        val minute = cal.get(Calendar.MINUTE)
+        val period = when {
+            hour24 < 5 -> "بالليل"
+            hour24 < 12 -> "الصبح"
+            hour24 < 17 -> "الضهر"
+            hour24 < 20 -> "العصر"
+            else -> "بالليل"
+        }
+        val hour12 = when {
+            hour24 == 0 -> 12
+            hour24 > 12 -> hour24 - 12
+            else -> hour24
+        }
+        val minuteLabel = when (minute) {
+            0 -> ""
+            15 -> " وربع"
+            30 -> " ونص"
+            45 -> " إلا ربع"
+            else -> " و$minute دقيقة"
+        }
+        val spokenHour = if (minute == 45) {
+            if (hour12 == 12) 1 else hour12 + 1
+        } else {
+            hour12
+        }
+        return "$dayLabel الساعة $spokenHour$minuteLabel $period"
+    }
+
+    private fun sameDay(a: Calendar, b: Calendar): Boolean =
+        a.get(Calendar.YEAR) == b.get(Calendar.YEAR) &&
+            a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
+
+    private val WEEKDAYS = mapOf(
+        "الاحد" to Calendar.SUNDAY,
+        "الاتنين" to Calendar.MONDAY,
+        "الاثنين" to Calendar.MONDAY,
+        "التلات" to Calendar.TUESDAY,
+        "الثلاثاء" to Calendar.TUESDAY,
+        "الاربعاء" to Calendar.WEDNESDAY,
+        "الخميس" to Calendar.THURSDAY,
+        "الجمعه" to Calendar.FRIDAY,
+        "السبت" to Calendar.SATURDAY
+    )
 
     private fun wordsAreFew(text: String): Boolean =
         text.split(" ").filter { it.isNotBlank() }.size <= 4

@@ -7,7 +7,9 @@ import android.os.Build
 import com.kaeni.assistant.ai.UsageCounter
 import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.MemoryStore
+import com.kaeni.assistant.data.HabitStore
 import com.kaeni.assistant.data.NotificationInbox
+import com.kaeni.assistant.data.ReminderStore
 
 class KaeniApp : Application() {
 
@@ -17,6 +19,10 @@ class KaeniApp : Application() {
         MemoryStore.init(this)
         AssistantPrefs.init(this)
         NotificationInbox.init(this)
+        HabitStore.init(this)
+        ReminderStore.init(this)
+        // Internal reminders survive reboot/update: re-arm them.
+        ReminderStore.rescheduleAll()
         createNotificationChannel()
     }
 

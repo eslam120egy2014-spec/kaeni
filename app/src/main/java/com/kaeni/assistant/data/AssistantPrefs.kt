@@ -17,6 +17,13 @@ object AssistantPrefs {
     private const val KEY_HA_BASE_URL = "ha_base_url"
     private const val KEY_HA_TOKEN = "ha_token"
     private const val KEY_HA_VACUUM_ENTITY = "ha_vacuum_entity"
+    private const val KEY_MORNING_GREETING_ENABLED = "morning_greeting_enabled"
+    private const val KEY_MORNING_START_MINUTE = "morning_start_minute"
+    private const val KEY_MORNING_END_MINUTE = "morning_end_minute"
+    private const val KEY_MORNING_MIN_SLEEP_MINUTES = "morning_min_sleep_minutes"
+    private const val KEY_LAST_MORNING_GREETING_DATE = "last_morning_greeting_date"
+    private const val KEY_HABIT_LEARNING_ENABLED = "habit_learning_enabled"
+    private const val KEY_OFFLINE_BRAIN_ENABLED = "offline_brain_enabled"
 
     @Volatile
     private var prefs: SharedPreferences? = null
@@ -58,4 +65,79 @@ object AssistantPrefs {
 
     val homeAssistantConfigured: Boolean
         get() = haBaseUrl.isNotBlank() && haToken.isNotBlank()
+
+    // ---- Morning greeting + habits + offline brain ----
+    // These are deliberately separate from the main brain/voice
+    // settings: turning any of them off must never disturb wake word,
+    // voice, memory, WhatsApp, notifications or the request counter.
+
+    /** Speak once when he first picks the phone up in the morning. */
+    var morningGreetingEnabled: Boolean
+        get() = prefs?.getBoolean(KEY_MORNING_GREETING_ENABLED, true) ?: true
+        set(value) {
+            prefs?.edit()?.putBoolean(KEY_MORNING_GREETING_ENABLED, value)?.apply()
+        }
+
+    /** Minutes after midnight; default window 05:00–11:00. */
+    var morningStartMinute: Int
+        get() = (prefs?.getInt(KEY_MORNING_START_MINUTE, 5 * 60) ?: (5 * 60))
+            .coerceIn(0, 23 * 60 + 59)
+        set(value) {
+            prefs?.edit()?.putInt(
+                KEY_MORNING_START_MINUTE, value.coerceIn(0, 23 * 60 + 59)
+            )?.apply()
+        }
+
+    var morningEndMinute: Int
+        get() = (prefs?.getInt(KEY_MORNING_END_MINUTE, 11 * 60) ?: (11 * 60))
+            .coerceIn(0, 23 * 60 + 59)
+        set(value) {
+            prefs?.edit()?.putInt(
+                KEY_MORNING_END_MINUTE, value.coerceIn(0, 23 * 60 + 59)
+            )?.apply()
+        }
+
+    /**
+     * How long the screen must have been off before an unlock counts
+     * as "he just woke up" rather than "he checked the phone again".
+     * Default four hours.
+     */
+    var morningMinSleepMinutes: Int
+        get() = (prefs?.getInt(KEY_MORNING_MIN_SLEEP_MINUTES, 240) ?: 240)
+            .coerceIn(30, 12 * 60)
+        set(value) {
+            prefs?.edit()?.putInt(
+                KEY_MORNING_MIN_SLEEP_MINUTES, value.coerceIn(30, 12 * 60)
+            )?.apply()
+        }
+
+    /** yyyy-MM-dd of the last spoken morning greeting (once per day). */
+    var lastMorningGreetingDate: String
+        get() = prefs?.getString(KEY_LAST_MORNING_GREETING_DATE, "").orEmpty()
+        set(value) {
+            prefs?.edit()?.putString(KEY_LAST_MORNING_GREETING_DATE, value)?.apply()
+        }
+
+    /**
+     * Learn wake time + repeated questions on-device only. On by
+     * default because he approved it; Settings explains exactly what
+     * is stored and offers one-tap erase. Turning it off stops both
+     * recording and using what was learned.
+     */
+    var habitLearningEnabled: Boolean
+        get() = prefs?.getBoolean(KEY_HABIT_LEARNING_ENABLED, true) ?: true
+        set(value) {
+            prefs?.edit()?.putBoolean(KEY_HABIT_LEARNING_ENABLED, value)?.apply()
+        }
+
+    /**
+     * Use the downloaded small offline brain for everyday talk.
+     * Only has an effect after the model is downloaded in Settings;
+     * hard questions still go to the free online keys first.
+     */
+    var offlineBrainEnabled: Boolean
+        get() = prefs?.getBoolean(KEY_OFFLINE_BRAIN_ENABLED, true) ?: true
+        set(value) {
+            prefs?.edit()?.putBoolean(KEY_OFFLINE_BRAIN_ENABLED, value)?.apply()
+        }
 }

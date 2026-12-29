@@ -7,6 +7,7 @@ activityCompose = "1.9.3"
 composeBom = "2024.12.01"
 coroutines = "1.9.0"
 onnxruntime = "1.22.0"
+mediapipeGenAi = "0.10.35"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -23,6 +24,10 @@ androidx-material-icons-extended = { group = "androidx.compose.material", name =
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 # Runs the offline Egyptian voice model (tiny-voca ONNX) on-device.
 onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }
+# Runs the small offline brain (Qwen2.5 0.5B .task) on-device.
+# The 547 MB model itself is downloaded once from Settings,
+# it is NOT inside the APK.
+mediapipe-tasks-genai = { group = "com.google.mediapipe", name = "tasks-genai", version.ref = "mediapipeGenAi" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

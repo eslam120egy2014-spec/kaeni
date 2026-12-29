@@ -118,7 +118,12 @@ data class KaeniUiState(
     val offlineVoiceDownloaded: Boolean = false,
     val offlineVoiceDownloading: Boolean = false,
     val offlineVoiceProgress: Float = 0f,
-    val offlineVoiceMessage: String = ""
+    val offlineVoiceMessage: String = "",
+    // Offline small brain (Qwen2.5 0.5B) download state for Settings.
+    val offlineBrainDownloaded: Boolean = false,
+    val offlineBrainDownloading: Boolean = false,
+    val offlineBrainProgress: Float = 0f,
+    val offlineBrainMessage: String = ""
 )
 
 data class ChatMessage(
