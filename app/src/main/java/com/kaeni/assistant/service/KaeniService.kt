@@ -43,6 +43,7 @@ import com.kaeni.assistant.ai.FocusManager
 import com.kaeni.assistant.ai.LocalReplies
 import com.kaeni.assistant.ai.GeminiVision
 import com.kaeni.assistant.ai.MasryBrain
+import com.kaeni.assistant.ai.NoKeyRouting
 import com.kaeni.assistant.ai.OfflineBrain
 import com.kaeni.assistant.data.WeatherPrayer
 import com.kaeni.assistant.speech.OfflineStt
@@ -130,6 +131,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     }
 
     private var speechRecognizer: SpeechRecognizer? = null
+    private var hearingFallbackTried = false
     private var wakeEngine: WakeWordEngine? = null
     private var tts: TextToSpeech? = null
     private var mediaPlayer: MediaPlayer? = null
@@ -402,6 +404,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             ACTION_DOWNLOAD_OFFLINE_BRAIN -> downloadOfflineBrain()
             ACTION_DELETE_OFFLINE_BRAIN -> deleteOfflineBrain()
             ACTION_TEST_OFFLINE_BRAIN -> testOfflineBrain()
+            ACTION_TEST_NO_KEY -> testNoKeyMode()
         }
         return START_STICKY
     }
@@ -1056,9 +1059,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 it.copy(offlineVoiceDownloading = false, offlineVoiceProgress = 0f)
             }
             if (result.isSuccess) {
+                if (settingsRepo.settings.value.voiceEngine == VoiceEngine.DEVICE) {
+                    settingsRepo.update { it.copy(voiceEngine = VoiceEngine.OFFLINE_MALE) }
+                }
                 refreshOfflineVoiceStatus(
-                    "نزل واتأكد منه. اختار «مصري أوفلاين» راجل أو ست من فوق، " +
-                        "وبعدها بيشتغل من غير نت خالص."
+                    "نزل واتأكد منه واتفعّل لوحده. بيشتغل من غير نت خالص، " +
+                        "وتقدر تبدل راجل أو ست من فوق."
                 )
             } else {
                 refreshOfflineVoiceStatus(
@@ -1465,6 +1471,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 it.copy(offlineBrainDownloading = false, offlineBrainProgress = 0f)
             }
             if (result.isSuccess) {
+                AssistantPrefs.offlineBrainEnabled = true
                 refreshOfflineBrainStatus(
                     "نزل واتأكد منه. الكلام اليومي هيترد عليه من الموبايل " +
                         "من غير مفاتيح، والأسئلة الصعبة لسه على المفاتيح المجانية. " +
@@ -1524,7 +1531,50 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    /**
+     * Settings button «جرّب من غير مفتاح»: proves the zero-key path
+     * end to end (brain on device + voice) with a spoken reply, or
+     * says out loud exactly what is missing.
+     */
+    private fun testNoKeyMode() {
+        cancelScheduledRunnables()
+        wakeEngine?.stop()
+        stopRecognitionInternal()
+        acquireInteractionWakeLock()
+        val masry = MasryBrain.isDownloaded(this)
+        val small = OfflineBrain.isDownloaded(this)
+        if (!masry && !small) {
+            showError(
+                NoKeyRouting.spokenFailure(false, masry, small),
+                autoSleepMs = 6000L
+            )
+            return
+        }
+        setState(RobotState.THINKING, "بيفكر على الموبايل")
+        activeAiJob?.cancel()
+        activeAiJob = serviceScope.launch {
+            val reply = askOfflineBrain(
+                emptyList(),
+                "قول صباح الفل بالعامية المصرية في جملة قصيرة وقولي إنت شغال من غير مفتاح.",
+                hasKey = false
+            )
+            if (isDestroyed) return@launch
+            if (reply.isNullOrBlank()) {
+                showError(
+                    NoKeyRouting.spokenFailure(false, masry, small),
+                    autoSleepMs = 6000L
+                )
+            } else {
+                KaeniStateHolder.update {
+                    it.copy(lastUserText = "تجربة من غير مفتاح", lastReplyText = reply)
+                }
+                speak(reply)
+            }
+        }
+    }
+
     // ---- State Transitions ----
+
 
     fun wakeAndListen() {
         mainHandler.post {
@@ -1533,8 +1583,10 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 showError("محتاج صلاحية الميكروفون عشان أسمعك.")
                 return@post
             }
+            hearingFallbackTried = false
             val useOfflineStt = OfflineStt.isDownloaded(this) &&
-                (AssistantPrefs.offlineSttPreferred || !hasInternet())
+                (AssistantPrefs.offlineSttPreferred || !hasInternet() ||
+                    !SpeechRecognizer.isRecognitionAvailable(this))
             if (!useOfflineStt && !SpeechRecognizer.isRecognitionAvailable(this)) {
                 showError("خدمة التعرف على الصوت مش متاحة على الجهاز ده.")
                 return@post
@@ -1603,11 +1655,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 if (isDestroyed) return@post
                 when {
                     !text.isNullOrBlank() -> processUserUtterance(text)
-                    hasInternet() && SpeechRecognizer.isRecognitionAvailable(this@KaeniService) -> {
+                    hasInternet() && SpeechRecognizer.isRecognitionAvailable(this@KaeniService) &&
+                        !hearingFallbackTried -> {
+                        hearingFallbackTried = true
                         setState(RobotState.LISTENING, "بيسمعك")
                         startRecognizer(RecognitionMode.COMMAND)
                     }
-                    else -> goToSleep(clearError = true)
+                    else -> showError(
+                        "مسمعتش كلام واضح يا صاحبي. ناديني وقولها تاني على مهلك."
+                    )
                 }
             }
         }
@@ -1705,12 +1761,21 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         updateNotification(state, fullScreenWake = false)
     }
 
-    private fun showError(message: String, autoSleepMs: Long = 3800L) {
+    private fun showError(
+        message: String,
+        autoSleepMs: Long = 3800L,
+        speakAloud: Boolean = true
+    ) {
         KaeniStateHolder.update {
             it.copy(errorMessage = message, partialTranscript = "", rmsLevel = 0f)
         }
         setState(RobotState.ERROR, "فيه مشكلة")
-        scheduleReturnToSleep(extraDelayMs = autoSleepMs)
+        // Never fail silently: the user may not be looking at the face.
+        if (speakAloud && !isDestroyed) {
+            speak(message)
+        } else {
+            scheduleReturnToSleep(extraDelayMs = autoSleepMs)
+        }
     }
 
     private fun scheduleReturnToSleep(extraDelayMs: Long = 0L) {
@@ -1817,15 +1882,33 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 return
             }
 
+            // Google hearing failed: if Midad is downloaded, ask him to
+            // repeat and hear him on-device instead of sleeping silently.
+            val canFallbackOffline = OfflineStt.isDownloaded(this@KaeniService) &&
+                !hearingFallbackTried
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> goToSleep(clearError = true)
-                SpeechRecognizer.ERROR_AUDIO -> showError("مشكلة في الميكروفون، جرب تاني.")
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
                 SpeechRecognizer.ERROR_NETWORK,
-                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> showError("مفيش نت للتعرف على الصوت.")
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                SpeechRecognizer.ERROR_SERVER,
+                SpeechRecognizer.ERROR_CLIENT -> {
+                    if (canFallbackOffline) {
+                        hearingFallbackTried = true
+                        setState(RobotState.LISTENING, "بيسمعك من الموبايل")
+                        speak("مسمعتكش كويس، قولها تاني.", afterSpeech = {
+                            if (!isDestroyed) listenOfflineStt()
+                        })
+                    } else {
+                        showError("مسمعتكش كويس يا صاحبي. ناديني وقولها تاني على مهلك.")
+                    }
+                }
+                SpeechRecognizer.ERROR_AUDIO -> showError("مشكلة في الميكروفون، جرب تاني.")
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> showError("صلاحية الميكروفون مطلوبة.")
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> showError("الميكروفون مشغول لحظة، جرب تاني.")
-                else -> goToSleep(clearError = true)
+                else -> showError("مسمعتكش كويس يا صاحبي. ناديني وقولها تاني على مهلك.")
             }
         }
 
@@ -1842,7 +1925,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             }
 
             if (bestText.isBlank()) {
-                goToSleep(clearError = true)
+                showError("مسمعتش كلام واضح يا صاحبي. ناديني وقولها تاني على مهلك.")
             } else {
                 processUserUtterance(bestText)
             }
@@ -2182,21 +2265,21 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
      */
     private suspend fun askOfflineBrain(
         history: List<ChatMessage>,
-        userText: String
+        userText: String,
+        hasKey: Boolean
     ): String? {
-        val preferMasry = AssistantPrefs.offlineBrainChoice == "masry"
-        if (preferMasry && MasryBrain.isDownloaded(this)) {
-            MasryBrain.ask(this, history, userText)?.let { return it }
-            if (OfflineBrain.isDownloaded(this)) {
-                return OfflineBrain.ask(this, history, userText)
+        val order = NoKeyRouting.brainOrder(
+            hasKey = hasKey,
+            choice = AssistantPrefs.offlineBrainChoice,
+            masryDownloaded = MasryBrain.isDownloaded(this),
+            smallDownloaded = OfflineBrain.isDownloaded(this)
+        )
+        for (brain in order) {
+            val reply = when (brain) {
+                NoKeyRouting.Brain.MASRY -> MasryBrain.ask(this, history, userText)
+                NoKeyRouting.Brain.SMALL -> OfflineBrain.ask(this, history, userText)
             }
-            return null
-        }
-        if (OfflineBrain.isDownloaded(this)) {
-            OfflineBrain.ask(this, history, userText)?.let { return it }
-        }
-        if (MasryBrain.isDownloaded(this)) {
-            return MasryBrain.ask(this, history, userText)
+            if (!reply.isNullOrBlank()) return reply
         }
         return null
     }
@@ -2294,9 +2377,16 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         setState(RobotState.THINKING, "بيفكر")
 
         val historySnapshot = conversationHistory.toList()
-        val offlineReady = AssistantPrefs.offlineBrainEnabled &&
-            (OfflineBrain.isDownloaded(this) || MasryBrain.isDownloaded(this))
-        val hardQuestion = OfflineBrain.isHardQuestion(userText)
+        val hasKey = AiClient.hasAnyKey(settings)
+        val masryDownloaded = MasryBrain.isDownloaded(this)
+        val smallDownloaded = OfflineBrain.isDownloaded(this)
+        val route = NoKeyRouting.route(
+            hasKey = hasKey,
+            offlineEnabledToggle = AssistantPrefs.offlineBrainEnabled,
+            masryDownloaded = masryDownloaded,
+            smallDownloaded = smallDownloaded,
+            hardQuestion = OfflineBrain.isHardQuestion(userText)
+        )
 
         activeAiJob?.cancel()
         activeAiJob = serviceScope.launch {
@@ -2304,17 +2394,17 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             var action: PhoneAction? = null
             var mood: RobotMood? = null
 
-            if (offlineReady && !hardQuestion) {
-                reply = askOfflineBrain(historySnapshot, userText)
+            if (route == NoKeyRouting.Route.OFFLINE_FIRST) {
+                reply = askOfflineBrain(historySnapshot, userText, hasKey)
                 if (reply != null) mood = RobotMood.HAPPY
             }
-            if (reply == null) {
+            if (reply == null && hasKey) {
                 when (
                     val result = AiClient.ask(
                         settings = settings,
                         history = historySnapshot,
                         userPrompt = userText,
-                        reportErrors = offlineReady,
+                        reportErrors = true,
                         batteryPercent = batteryPercent,
                         isCharging = isCharging
                     )
@@ -2325,17 +2415,17 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                         mood = result.mood
                     }
                     is AiResult.Error -> {
-                        if (offlineReady) {
-                            reply = askOfflineBrain(historySnapshot, userText)
-                        }
+                        reply = askOfflineBrain(historySnapshot, userText, hasKey)
                         if (reply == null) {
-                            val message = when {
+                            val message = if (
                                 result.userMessage.contains("429") ||
-                                    result.userMessage.contains("حد") ->
-                                    "أنا تعبت شوية وخلصت طاقتي النهاردة يا صاحبي، جربني بعد شوية."
-                                offlineReady ->
-                                    "دماغي مش راضية تشتغل دلوقتي يا صاحبي، جربني كمان شوية."
-                                else -> result.userMessage
+                                result.userMessage.contains("حد")
+                            ) {
+                                "أنا تعبت شوية وخلصت طاقتي النهاردة يا صاحبي، جربني بعد شوية."
+                            } else {
+                                NoKeyRouting.spokenFailure(
+                                    hasKey, masryDownloaded, smallDownloaded
+                                )
                             }
                             KaeniStateHolder.update {
                                 it.copy(lastReplyText = message, robotMood = RobotMood.SLEEPY)
@@ -2345,6 +2435,18 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                         }
                     }
                 }
+            }
+            if (reply == null) {
+                // Zero keys and the on-device brain could not answer:
+                // say why out loud, never sleep silently.
+                val message = NoKeyRouting.spokenFailure(
+                    hasKey, masryDownloaded, smallDownloaded
+                )
+                KaeniStateHolder.update {
+                    it.copy(lastReplyText = message, robotMood = RobotMood.SLEEPY)
+                }
+                showError(message, autoSleepMs = 4500L)
+                return@launch
             }
 
             val finalReply = reply ?: return@launch
@@ -2576,6 +2678,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             "com.kaeni.assistant.action.DELETE_OFFLINE_BRAIN"
         const val ACTION_TEST_OFFLINE_BRAIN =
             "com.kaeni.assistant.action.TEST_OFFLINE_BRAIN"
+        const val ACTION_TEST_NO_KEY =
+            "com.kaeni.assistant.action.TEST_NO_KEY"
 
         private val ASYNC_ACTION_TYPES = setOf(
             "WEATHER", "PRAYER_TIMES", "NEXT_PRAYER",

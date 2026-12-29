@@ -4,6 +4,7 @@ import com.kaeni.assistant.actions.PhoneActionExecutor
 import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.FocusManager
 import com.kaeni.assistant.ai.LocalReplies
+import com.kaeni.assistant.ai.NoKeyRouting
 import com.kaeni.assistant.data.QuickNotesStore
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.RobotMood
@@ -209,6 +210,62 @@ class KaeniCoreTests {
         assertEquals(
             WakeMatchPolicy.Decision.NONE,
             WakeMatchPolicy.decide(best = 2.0f, hits = 1, templateCount = 3, threshold = 3.0f, bestNegative = Float.MAX_VALUE)
+        )
+    }
+
+    @Test
+    fun noKeyModeAnswersFromDownloadedMasryBrain() {
+        // No key + Masry downloaded + toggle left off + hard question:
+        // still offline-first, Egyptian brain leads.
+        assertEquals(
+            NoKeyRouting.Route.OFFLINE_FIRST,
+            NoKeyRouting.route(
+                hasKey = false, offlineEnabledToggle = false,
+                masryDownloaded = true, smallDownloaded = false,
+                hardQuestion = true
+            )
+        )
+        assertEquals(
+            listOf(NoKeyRouting.Brain.MASRY, NoKeyRouting.Brain.SMALL),
+            NoKeyRouting.brainOrder(
+                hasKey = false, choice = "small",
+                masryDownloaded = true, smallDownloaded = true
+            )
+        )
+    }
+
+    @Test
+    fun noKeyNoBrainIsLocalOnlyWithSpokenGuidance() {
+        assertEquals(
+            NoKeyRouting.Route.LOCAL_ONLY,
+            NoKeyRouting.route(
+                hasKey = false, offlineEnabledToggle = true,
+                masryDownloaded = false, smallDownloaded = false,
+                hardQuestion = false
+            )
+        )
+        assertTrue(
+            NoKeyRouting.spokenFailure(false, false, false).contains("المخ المصري")
+        )
+        assertTrue(
+            NoKeyRouting.spokenFailure(false, true, false).contains("معرفش يرد")
+        )
+    }
+
+    @Test
+    fun withKeyHardQuestionsGoOnlineDailyGoesOffline() {
+        assertEquals(
+            NoKeyRouting.Route.ONLINE_FIRST,
+            NoKeyRouting.route(true, true, true, false, hardQuestion = true)
+        )
+        assertEquals(
+            NoKeyRouting.Route.OFFLINE_FIRST,
+            NoKeyRouting.route(true, true, true, false, hardQuestion = false)
+        )
+        // Saved choice leads when a key exists.
+        assertEquals(
+            listOf(NoKeyRouting.Brain.SMALL, NoKeyRouting.Brain.MASRY),
+            NoKeyRouting.brainOrder(true, "small", true, true)
         )
     }
 }

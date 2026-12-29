@@ -1344,7 +1344,7 @@ fun SettingsScreen(
 
                 // Assistant extras: memory, WhatsApp by name,
                 // notifications, Roborock / smart home.
-                AssistantSettingsCards(accentColor, uiState)
+                AssistantSettingsCards(accentColor, uiState, settings)
 
                 // Start/Return CTA
                 Button(

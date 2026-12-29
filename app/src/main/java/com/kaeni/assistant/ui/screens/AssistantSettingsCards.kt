@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import com.kaeni.assistant.actions.ContactsHelper
+import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.MasryBrain
 import com.kaeni.assistant.ai.OfflineBrain
 import com.kaeni.assistant.data.AssistantPrefs
@@ -63,7 +64,10 @@ import com.kaeni.assistant.data.MemoryStore
 import com.kaeni.assistant.data.NotificationInbox
 import com.kaeni.assistant.data.ReminderStore
 import com.kaeni.assistant.home.HomeAssistantClient
+import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.KaeniUiState
+import com.kaeni.assistant.model.VoiceEngine
+import com.kaeni.assistant.voice.OfflineEgyptianVoice
 import com.kaeni.assistant.service.KaeniAccessibilityService
 import com.kaeni.assistant.service.KaeniService
 import com.kaeni.assistant.speech.OfflineStt
@@ -90,7 +94,12 @@ import kotlinx.coroutines.withContext
  * brain/voice settings.
  */
 @Composable
-fun AssistantSettingsCards(accentColor: Color, uiState: KaeniUiState) {
+fun AssistantSettingsCards(
+    accentColor: Color,
+    uiState: KaeniUiState,
+    settings: KaeniSettings
+) {
+    NoKeyStatusCard(accentColor, settings)
     SmartCompanionCard(accentColor, uiState)
     QuickNotesCard(accentColor)
     MorningGreetingCard(accentColor)
@@ -105,6 +114,61 @@ fun AssistantSettingsCards(accentColor: Color, uiState: KaeniUiState) {
     OfflineSttCard(accentColor)
     AccessibilityCard(accentColor)
     SmartHomeCard(accentColor)
+}
+
+@Composable
+private fun NoKeyStatusCard(accentColor: Color, settings: KaeniSettings) {
+    val context = LocalContext.current
+    var refresh by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) { refresh++ }
+    val hasKey = AiClient.hasAnyKey(settings)
+    val masry = remember(refresh) { MasryBrain.isDownloaded(context) }
+    val small = remember(refresh) { OfflineBrain.isDownloaded(context) }
+    val hearing = remember(refresh) { OfflineStt.isDownloaded(context) }
+    val voice = remember(refresh) { OfflineEgyptianVoice.isDownloaded(context) }
+    fun line(ok: Boolean, yes: String, no: String) = if (ok) "✓ $yes" else "✗ $no"
+    AssistantCard(title = "وضع من غير مفتاح") {
+        Text(
+            text = if (hasKey) {
+                "فيه مفتاح محطوط، والكلام اليومي بيرد من المخ اللي على الموبايل لو محمّل، " +
+                    "والأسئلة الصعبة على المفتاح."
+            } else {
+                "مفيش أي مفتاح محطوط، وكائني شغال من الموبايل نفسه: الأوامر المحلية " +
+                    "دايماً، والكلام العام من المخ المحمّل. مش محتاج تفعّل حاجة بإيدك."
+            },
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+        Text(
+            text = line(masry, "المخ المصري محمّل وبيرد على الكلام من غير مفتاح",
+                "المخ المصري مش محمّل") + "\n" +
+                line(small, "المخ الصغير محمّل", "المخ الصغير مش محمّل") + "\n" +
+                line(hearing, "السماع الأوفلاين محمّل وبيشتغل من غير نت",
+                    "السماع الأوفلاين مش محمّل (السماع على جوجل ومحتاج نت)") + "\n" +
+                line(voice, "الصوت المصري محمّل" +
+                    if (settings.voiceEngine == VoiceEngine.DEVICE) " بس الصوت الحالي صوت الجهاز"
+                    else " وهو الصوت الحالي",
+                    "الصوت المصري مش محمّل (صوت الجهاز)"),
+            color = TextPrimary, fontSize = 13.sp, lineHeight = 20.sp
+        )
+        Button(
+            onClick = {
+                refresh++
+                KaeniService.sendAction(context, KaeniService.ACTION_TEST_NO_KEY)
+            },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = accentColor,
+                contentColor = SurfaceDark
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(text = "جرّب من غير مفتاح", fontSize = 13.sp)
+        }
+        Text(
+            text = "أوامر بترد دايماً من غير أي تحميل ولا مفتاح: «الساعة كام»، " +
+                "«ملخص يومي»، «الجو إيه»، «شغل الكشاف».",
+            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+        )
+    }
 }
 
 @Composable
@@ -896,8 +960,13 @@ private fun MasryBrainCard(accentColor: Color) {
                         val result = MasryBrain.download(context) { progress = it }
                         downloading = false
                         downloaded = MasryBrain.isDownloaded(context)
+                        if (result.isSuccess) {
+                            AssistantPrefs.offlineBrainEnabled = true
+                            AssistantPrefs.offlineBrainChoice = "masry"
+                            useMasry = true
+                        }
                         message = if (result.isSuccess) {
-                            "المخ المصري وصل ✓ فعّل المفتاح اللي فوق عشان يرد هو."
+                            "المخ المصري وصل واتفعّل لوحده ✓ هيرد هو على الكلام، من غير أي مفتاح."
                         } else {
                             "التحميل مكملش، جرب تاني على واي فاي وهيكمل من مكانه."
                         }
@@ -1040,7 +1109,8 @@ private fun OfflineSttCard(accentColor: Color) {
                         downloading = false
                         downloaded = OfflineStt.isDownloaded(context)
                         message = if (result.isSuccess) {
-                            "نزل نموذج السماع الأوفلاين على الموبايل."
+                            "نزل نموذج السماع الأوفلاين واتفعّل لوحده: بيشتغل من غير نت، " +
+                                "ولو سماع جوجل فشل بيجربه تلقائياً."
                         } else {
                             result.exceptionOrNull()?.localizedMessage ?: "التحميل فشل، جرب على واي فاي ثابت."
                         }

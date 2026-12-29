@@ -5,7 +5,6 @@ import android.content.Context
 import android.os.Build
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import com.google.mediapipe.tasks.genai.llminference.LlmInferenceSession
-import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.MemoryStore
 import com.kaeni.assistant.model.ChatMessage
 import kotlinx.coroutines.Dispatchers
@@ -242,7 +241,8 @@ object OfflineBrain {
         history: List<ChatMessage>,
         userPrompt: String
     ): String? {
-        if (!AssistantPrefs.offlineBrainEnabled) return null
+        // No toggle check here: NoKeyRouting decides. With no API key
+        // a downloaded brain must answer even if a toggle was left off.
         if (!isDownloaded(context) || !deviceCanRun(context)) return null
         return withTimeoutOrNull(GENERATION_TIMEOUT_MS) {
             mutex.withLock {
