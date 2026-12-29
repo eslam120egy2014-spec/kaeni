@@ -416,6 +416,34 @@ class WakeWordEngine(
      * too-short noise / timeout; recorderError=true means the mic
      * itself failed and the caller must back off, not spin or die.
      */
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecordWithFallback(bufferSize: Int): AudioRecord? {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        )
+        for (source in sources) {
+            val candidate = try {
+                AudioRecord(
+                    source,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                )
+            } catch (_: Exception) {
+                null
+            }
+            if (candidate != null) {
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    return candidate
+                }
+                try { candidate.release() } catch (_: Exception) {}
+            }
+        }
+        return null
+    }
+
     @SuppressLint("MissingPermission") // caller checks RECORD_AUDIO first
     private fun captureSpeechSegment(timeoutMs: Long, gen: Long): CaptureOutcome {
         fun stopped(): Boolean = !isCurrent(gen) || (timeoutMs == 0L && !running)
@@ -426,21 +454,8 @@ class WakeWordEngine(
         )
         if (minBuffer <= 0) return CaptureOutcome(null, recorderError = true)
         val bufferSize = max(minBuffer, CHUNK_SAMPLES * 4)
-        val rec = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferSize
-            )
-        } catch (_: Exception) {
-            return CaptureOutcome(null, recorderError = true)
-        }
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            try { rec.release() } catch (_: Exception) {}
-            return CaptureOutcome(null, recorderError = true)
-        }
+        val rec = createAudioRecordWithFallback(bufferSize)
+            ?: return CaptureOutcome(null, recorderError = true)
         // Register under stateLock so a stop() racing recorder
         // creation either sees this recorder (and stops it) or has
         // already bumped the generation (and we never start it).

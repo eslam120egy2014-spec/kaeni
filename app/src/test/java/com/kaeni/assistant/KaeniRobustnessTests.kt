@@ -216,4 +216,27 @@ class KaeniRobustnessTests {
             )
         )
     }
+
+    @Test
+    fun extractOpenAiMessageTextHandlesStringAndArrayContent() {
+        val strMsg = org.json.JSONObject().put("content", "  أهلاً يا صاحبي  ")
+        assertEquals("أهلاً يا صاحبي", AiClient.extractOpenAiMessageText(strMsg))
+
+        val arr = org.json.JSONArray()
+            .put(org.json.JSONObject().put("type", "text").put("text", "أهلاً"))
+            .put(org.json.JSONObject().put("type", "text").put("text", "بيك"))
+        val arrMsg = org.json.JSONObject().put("content", arr)
+        assertEquals("أهلاً بيك", AiClient.extractOpenAiMessageText(arrMsg))
+
+        assertEquals("", AiClient.extractOpenAiMessageText(org.json.JSONObject()))
+        assertEquals("", AiClient.extractOpenAiMessageText(null))
+    }
+
+    @Test
+    fun faceStylesPreserveExistingAndIncludeNewStyles() {
+        val names = com.kaeni.assistant.model.FaceStyle.entries.map { it.name }
+        assertTrue(names.containsAll(listOf("ROBOT", "CAT", "OWL", "MOON", "MINIMAL", "SUN")))
+        assertTrue(names.containsAll(listOf("ORB", "CYBER", "GHOST")))
+        assertEquals(9, names.size)
+    }
 }

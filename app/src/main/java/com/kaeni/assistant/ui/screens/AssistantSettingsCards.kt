@@ -102,7 +102,7 @@ fun AssistantSettingsCards(
     uiState: KaeniUiState,
     settings: KaeniSettings
 ) {
-    NoKeyStatusCard(accentColor, settings)
+    NoKeyStatusCard(accentColor, uiState, settings)
     DiagnosticsCard(accentColor, uiState, settings)
     SmartCompanionCard(accentColor, uiState)
     QuickNotesCard(accentColor)
@@ -121,15 +121,15 @@ fun AssistantSettingsCards(
 }
 
 @Composable
-private fun NoKeyStatusCard(accentColor: Color, settings: KaeniSettings) {
+private fun NoKeyStatusCard(accentColor: Color, uiState: KaeniUiState, settings: KaeniSettings) {
     val context = LocalContext.current
     var refresh by remember { mutableStateOf(0) }
     LaunchedEffect(Unit) { refresh++ }
     val hasKey = AiClient.hasAnyKey(settings)
-    val masry = remember(refresh) { MasryBrain.isDownloaded(context) }
-    val small = remember(refresh) { OfflineBrain.isDownloaded(context) }
-    val hearing = remember(refresh) { OfflineStt.isDownloaded(context) }
-    val voice = remember(refresh) { OfflineEgyptianVoice.isDownloaded(context) }
+    val masry = remember(refresh, uiState.offlineBrainDownloaded) { MasryBrain.isDownloaded(context) }
+    val small = remember(refresh, uiState.offlineBrainDownloaded) { OfflineBrain.isDownloaded(context) }
+    val hearing = remember(refresh, uiState.isServiceRunning) { OfflineStt.isDownloaded(context) }
+    val voice = remember(refresh, uiState.offlineVoiceDownloaded) { OfflineEgyptianVoice.isDownloaded(context) }
     fun line(ok: Boolean, yes: String, no: String) = if (ok) "✓ $yes" else "✗ $no"
     AssistantCard(title = "وضع من غير مفتاح") {
         Text(

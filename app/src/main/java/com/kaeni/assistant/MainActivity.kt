@@ -160,11 +160,14 @@ class MainActivity : ComponentActivity() {
                 setImmersiveMode(!showSettings)
             }
 
-            // Keep-screen-on is desk mode's job only; holding it
-            // permanently drained battery whenever the face was open.
-            LaunchedEffect(settings.deskModeEnabled, settings.serviceEnabledByUser) {
+            // Keep screen on in desk mode OR while actively talking/listening/thinking
+            // so the screen doesn't time out mid-answer over the lock screen.
+            val isInteracting = uiState.robotState == RobotState.LISTENING ||
+                uiState.robotState == RobotState.THINKING ||
+                uiState.robotState == RobotState.SPEAKING
+            LaunchedEffect(settings.deskModeEnabled, settings.serviceEnabledByUser, isInteracting) {
                 applyKeepScreenOn(
-                    settings.deskModeEnabled && settings.serviceEnabledByUser
+                    isInteracting || (settings.deskModeEnabled && settings.serviceEnabledByUser)
                 )
             }
 
@@ -382,19 +385,31 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        // Relaunched over the lock by desk mode / full-screen intent.
+        // Relaunched over the lock by wake word / desk mode / full-screen intent.
+        KaeniService.cancelWakeNotification(this)
         if (isSecureKeyguardLocked()) showSettingsState.value = false
         configureAodWindow()
         dismissKeyguardIfNotSecure()
     }
 
+    override fun onStop() {
+        // Hide Settings immediately when locking so API keys never flash
+        // for even one frame when the face reappears over a secure lock.
+        if (isSecureKeyguardLocked()) {
+            showSettingsState.value = false
+        }
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
+        KaeniService.cancelWakeNotification(this)
         val micGranted = checkMicPermission()
         val micPermissionChanged =
             KaeniStateHolder.uiState.value.hasMicPermission != micGranted
         micPermissionState.value = micGranted
         if (isSecureKeyguardLocked()) showSettingsState.value = false
+        configureAodWindow()
         batteryExemptState.value = isIgnoringBatteryOptimizations()
         overlayAllowedState.value = Settings.canDrawOverlays(this)
         fullScreenIntentAllowedState.value = canUseFullScreenIntent()
@@ -542,7 +557,11 @@ class MainActivity : ComponentActivity() {
 
     private fun configureAodWindow() {
         val s = settingsRepo.settings.value
-        applyKeepScreenOn(s.deskModeEnabled && s.serviceEnabledByUser)
+        val state = KaeniStateHolder.uiState.value.robotState
+        val isInteracting = state == RobotState.LISTENING ||
+            state == RobotState.THINKING ||
+            state == RobotState.SPEAKING
+        applyKeepScreenOn(isInteracting || (s.deskModeEnabled && s.serviceEnabledByUser))
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -583,4 +602,3 @@ class MainActivity : ComponentActivity() {
         ) == PackageManager.PERMISSION_GRANTED
     }
 }
-

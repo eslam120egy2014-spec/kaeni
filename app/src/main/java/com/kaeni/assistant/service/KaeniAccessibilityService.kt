@@ -3,8 +3,11 @@ package com.kaeni.assistant.service
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.kaeni.assistant.actions.AppNicknames
+import com.kaeni.assistant.util.ArabicText
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
@@ -38,6 +41,14 @@ import java.util.Locale
  *   some other app by mistake. Callers should use the overload
  *   that also verifies the chat title and/or the draft text, so a
  *   chat that opened on the wrong person is never sent to.
+ * - The generic control functions ([clickByText], [scrollForward],
+ *   [scrollBackward], [typeIntoFocused]) refuse sensitive screens
+ *   outright, never touch password fields, and [clickByText]
+ *   additionally refuses dangerous labels (send/delete/pay/buy…)
+ *   unless the caller passes `allowDangerous = true` explicitly —
+ *   which a caller may only do after the user confirmed that exact
+ *   action. There is no path here that enters or bypasses a
+ *   password or a payment confirmation on its own.
  *
  * The companion functions are safe to call when the service is off:
  * they simply return `false` / `""`. Call them from the main
@@ -240,8 +251,244 @@ class KaeniAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Clicks the first visible node whose text/content-description
+     * matches [text] after [ArabicText] normalization (exact match
+     * preferred, then label-contains-query), clicking the node or
+     * its nearest clickable ancestor.
+     *
+     * Refuses (false) when: the screen is sensitive, the query
+     * itself is a dangerous label and [allowDangerous] is false, or
+     * every match's own label is dangerous and [allowDangerous] is
+     * false (e.g. query «تأكيد» matching «تأكيد الدفع»). Password
+     * nodes are never click targets.
+     */
+    private fun clickByTextInternal(text: String, allowDangerous: Boolean): Boolean {
+        val query = ArabicText.normalize(text)
+        if (query.isBlank()) return false
+        if (!allowDangerous && AppNicknames.isDangerousLabel(text)) return false
+
+        val root = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        if (isSensitivePackage(root.packageName?.toString())) {
+            recycleAll(listOf(root))
+            return false
+        }
+
+        val obtained = mutableListOf(root)
+        try {
+            val exactMatches = mutableListOf<Pair<AccessibilityNodeInfo, String>>()
+            val containsMatches = mutableListOf<Pair<AccessibilityNodeInfo, String>>()
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.addLast(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < MAX_NODES_CLICK) {
+                val node = queue.removeFirst()
+                visited++
+
+                if (node.isVisibleToUser && node.isEnabled && !node.isPassword) {
+                    val labels = listOfNotNull(
+                        node.text?.toString(),
+                        node.contentDescription?.toString(),
+                    ).filter { it.isNotBlank() }
+                    for (label in labels) {
+                        val normalized = ArabicText.normalize(label)
+                        when {
+                            normalized == query -> exactMatches += node to label
+                            normalized.contains(query) -> containsMatches += node to label
+                        }
+                    }
+                }
+
+                for (i in 0 until node.childCount) {
+                    val child = try {
+                        node.getChild(i)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (child != null) {
+                        obtained.add(child)
+                        queue.addLast(child)
+                    }
+                }
+            }
+
+            // Exact matches first; a dangerous-labelled match is
+            // skipped (not clicked) unless explicitly allowed, so a
+            // benign match later in the tree can still be used.
+            for ((node, label) in exactMatches + containsMatches) {
+                if (!allowDangerous && AppNicknames.isDangerousLabel(label)) continue
+                if (clickNodeOrAncestor(node, obtained)) return true
+            }
+            return false
+        } catch (_: Exception) {
+            return false
+        } finally {
+            recycleAll(obtained)
+        }
+    }
+
+    /**
+     * Scrolls the first visible scrollable node that accepts the
+     * action. Refuses sensitive screens.
+     */
+    private fun scrollInternal(forward: Boolean): Boolean {
+        val root = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        if (isSensitivePackage(root.packageName?.toString())) {
+            recycleAll(listOf(root))
+            return false
+        }
+
+        val action = if (forward) {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+        val obtained = mutableListOf(root)
+        try {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.addLast(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < MAX_NODES_CLICK) {
+                val node = queue.removeFirst()
+                visited++
+
+                if (node.isVisibleToUser && node.isScrollable) {
+                    val scrolled = try {
+                        node.performAction(action)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (scrolled) return true
+                }
+
+                for (i in 0 until node.childCount) {
+                    val child = try {
+                        node.getChild(i)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (child != null) {
+                        obtained.add(child)
+                        queue.addLast(child)
+                    }
+                }
+            }
+            return false
+        } catch (_: Exception) {
+            return false
+        } finally {
+            recycleAll(obtained)
+        }
+    }
+
+    /**
+     * Replaces the text of the currently focused editable field
+     * with [text] (ACTION_SET_TEXT). Refuses sensitive screens,
+     * password fields, and blank text (so a caller bug can never
+     * wipe a field). The text is entered on-device only.
+     */
+    private fun typeIntoFocusedInternal(text: String): Boolean {
+        if (text.isBlank()) return false
+        val root = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        if (isSensitivePackage(root.packageName?.toString())) {
+            recycleAll(listOf(root))
+            return false
+        }
+
+        val obtained = mutableListOf(root)
+        try {
+            var target = try {
+                root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            } catch (_: Exception) {
+                null
+            }
+            if (target != null) obtained.add(target)
+
+            // Fallback: some apps report focus only via isFocused.
+            if (target == null) {
+                val queue = ArrayDeque<AccessibilityNodeInfo>()
+                queue.addLast(root)
+                var visited = 0
+                while (queue.isNotEmpty() && visited < MAX_NODES_CLICK && target == null) {
+                    val node = queue.removeFirst()
+                    visited++
+                    if (node.isFocused && node.isEditable) {
+                        target = node
+                        break
+                    }
+                    for (i in 0 until node.childCount) {
+                        val child = try {
+                            node.getChild(i)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (child != null) {
+                            obtained.add(child)
+                            queue.addLast(child)
+                        }
+                    }
+                }
+            }
+
+            val field = target ?: return false
+            if (!field.isEditable || field.isPassword ||
+                !field.isVisibleToUser || !field.isEnabled
+            ) {
+                return false
+            }
+            val args = Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    text.take(MAX_TYPE_CHARS),
+                )
+            }
+            return try {
+                field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            } catch (_: Exception) {
+                false
+            }
+        } catch (_: Exception) {
+            return false
+        } finally {
+            recycleAll(obtained)
+        }
+    }
+
+    private fun globalActionInternal(action: Int): Boolean = try {
+        performGlobalAction(action)
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun currentPackageInternal(): String? {
+        val root = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        return try {
+            root.packageName?.toString()?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        } finally {
+            recycleAll(listOf(root))
+        }
+    }
+
     private fun normalizeForCompare(text: String): String =
-        com.kaeni.assistant.util.ArabicText.normalize(text)
+        ArabicText.normalize(text)
 
     private fun isSensitivePackage(packageName: String?): Boolean {
         val pkg = packageName?.lowercase(Locale.ROOT) ?: return true
@@ -345,6 +592,56 @@ class KaeniAccessibilityService : AccessibilityService() {
         fun readScreenText(): String =
             instance?.readScreenTextInternal() ?: ""
 
+        /**
+         * Clicks the visible element labelled [text] (ArabicText-
+         * normalized match on text/content-description), or its
+         * nearest clickable ancestor. False when the service is
+         * off, the screen is sensitive, nothing matches, or the
+         * label is dangerous (send/delete/pay/buy/confirm…) and
+         * [allowDangerous] is false. Pass [allowDangerous] = true
+         * only after the user explicitly confirmed that exact
+         * action; it never overrides the sensitive-screen refusal.
+         */
+        fun clickByText(text: String, allowDangerous: Boolean = false): Boolean =
+            instance?.clickByTextInternal(text, allowDangerous) ?: false
+
+        /** Scrolls the current screen forward/down. False when off or sensitive. */
+        fun scrollForward(): Boolean =
+            instance?.scrollInternal(forward = true) ?: false
+
+        /** Scrolls the current screen backward/up. False when off or sensitive. */
+        fun scrollBackward(): Boolean =
+            instance?.scrollInternal(forward = false) ?: false
+
+        /**
+         * Replaces the focused editable field's text with [text].
+         * False when the service is off, the screen is sensitive,
+         * no editable field is focused, or the focused field is a
+         * password field (never typed into).
+         */
+        fun typeIntoFocused(text: String): Boolean =
+            instance?.typeIntoFocusedInternal(text) ?: false
+
+        /** System Back. False when the service is off. */
+        fun pressBack(): Boolean =
+            instance?.globalActionInternal(AccessibilityService.GLOBAL_ACTION_BACK) ?: false
+
+        /** System Home. False when the service is off. */
+        fun pressHome(): Boolean =
+            instance?.globalActionInternal(AccessibilityService.GLOBAL_ACTION_HOME) ?: false
+
+        /** System Recents (overview). False when the service is off. */
+        fun pressRecents(): Boolean =
+            instance?.globalActionInternal(AccessibilityService.GLOBAL_ACTION_RECENTS) ?: false
+
+        /**
+         * Package name of the foreground app, or null when the
+         * service is off / no window is active. Package name only —
+         * no screen content.
+         */
+        fun currentPackage(): String? =
+            instance?.currentPackageInternal()
+
         private val WHATSAPP_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
 
         /** Screens [readScreenText] refuses outright. */
@@ -377,6 +674,7 @@ class KaeniAccessibilityService : AccessibilityService() {
         private const val MAX_TEXT_CHARS = 4_000
         private const val MAX_LINE_CHARS = 500
         private const val MAX_PARENT_HOPS = 3
+        private const val MAX_TYPE_CHARS = 2_000
 
         /**
          * Nodes must be recycled before API 33; from API 33 recycle()

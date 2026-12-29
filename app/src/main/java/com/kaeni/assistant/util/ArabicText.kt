@@ -156,7 +156,9 @@ object ArabicText {
 
     /** Removes a leading wake phrase from normalized text. */
     fun stripWakePhrase(normalizedText: String, extraWakePhrases: List<String> = emptyList()): String {
-        var t = normalizedText.trim()
+        // Normalize here too: callers (and tests) may pass raw spelling
+        // («اصحى يا كائني») while prefixes are compared normalized.
+        var t = normalize(normalizedText)
         val prefixes = (listOf(
             "اصحي يا كائني", "اصحى يا كائني", "يا كائني", "كائني", "اصحي", "اصحى",
             "يا كو", "ياكايني"

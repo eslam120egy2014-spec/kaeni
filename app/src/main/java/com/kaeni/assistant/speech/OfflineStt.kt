@@ -297,10 +297,12 @@ object OfflineStt {
         // Cancelling the caller disconnects the socket so a
         // blocked read stops now, not at the read timeout.
         val cancelHandle = currentCoroutineContext()[Job]
-            ?.invokeOnCancellation {
-                try {
-                    connection.disconnect()
-                } catch (_: Throwable) {
+            ?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) {
+                    try {
+                        connection.disconnect()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         try {

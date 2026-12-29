@@ -581,38 +581,40 @@ object WeatherPrayer {
         return best
     }
 
-    private fun parseCachedPrayerDay(raw: String): PrayerDay? = try {
-        val json = JSONObject(raw)
-        val timings = json.getJSONObject("minutes")
-        val minutes = mutableMapOf<String, Int>()
-        val knownKeys = PRAYERS.map { it.key }.toSet()
-        val keys = timings.keys()
-        while (keys.hasNext()) {
-            val key = keys.next()
-            if (key !in knownKeys) continue
-            val value = timings.getInt(key)
-            if (value !in 0..1439) return null
-            minutes[key] = value
-        }
-        // Same bar as the network fetch: Fajr and Isha are the
-        // anchors; a cache without them is not a usable schedule
-        // (it previously made "next prayer" claim Isha is now).
-        if (!minutes.containsKey("Fajr") || !minutes.containsKey("Isha")) {
-            null
-        } else {
-            val fetchedAt = json.getLong("fetchedAtMs")
-            if (fetchedAt <= 0L) {
+    private fun parseCachedPrayerDay(raw: String): PrayerDay? {
+        return try {
+            val json = JSONObject(raw)
+            val timings = json.getJSONObject("minutes")
+            val minutes = mutableMapOf<String, Int>()
+            val knownKeys = PRAYERS.map { it.key }.toSet()
+            val keys = timings.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (key !in knownKeys) continue
+                val value = timings.getInt(key)
+                if (value !in 0..1439) return null
+                minutes[key] = value
+            }
+            // Same bar as the network fetch: Fajr and Isha are the
+            // anchors; a cache without them is not a usable schedule
+            // (it previously made "next prayer" claim Isha is now).
+            if (!minutes.containsKey("Fajr") || !minutes.containsKey("Isha")) {
                 null
             } else {
-                PrayerDay(
-                    dateKey = json.getString("dateKey"),
-                    minutes = minutes,
-                    fetchedAtMs = fetchedAt
-                )
+                val fetchedAt = json.getLong("fetchedAtMs")
+                if (fetchedAt <= 0L) {
+                    null
+                } else {
+                    PrayerDay(
+                        dateKey = json.getString("dateKey"),
+                        minutes = minutes,
+                        fetchedAtMs = fetchedAt
+                    )
+                }
             }
+        } catch (e: Exception) {
+            null
         }
-    } catch (e: Exception) {
-        null
     }
 
     /** Drop cache entries older than a week so prefs stay tiny. */

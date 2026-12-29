@@ -6,6 +6,7 @@ import com.kaeni.assistant.data.MemoryStore
 import com.kaeni.assistant.data.NotificationInbox
 import com.kaeni.assistant.data.QuickNotesStore
 import com.kaeni.assistant.data.ReminderStore
+import com.kaeni.assistant.data.StructuredMemory
 import com.kaeni.assistant.model.RobotMood
 import com.kaeni.assistant.util.ArabicText
 import org.json.JSONObject
@@ -123,6 +124,10 @@ object LocalReplies {
         notesReply(rawText, text)?.let { return it }
         hardwareReply(text)?.let { return it }
         funPickerReply(rawText, text)?.let { return it }
+
+        // 1.5 Phone control + structured memory (0.14.0)
+        controlReply(rawText, text)?.let { return it }
+        structuredMemoryReply(rawText, text)?.let { return it }
 
         // 2. Existing assistant extras
         reminderReply(rawText, text)?.let { return it }
@@ -1480,4 +1485,80 @@ object LocalReplies {
     )
 
     private fun normalize(text: String): String = ArabicText.normalize(text)
+
+    /** Accessibility phone control commands (optional, user-enabled). */
+    private fun controlReply(rawText: String, text: String): LocalReply? {
+        when {
+            text in setOf("ارجع", "ارجع ورا", "رجوع", "back") ->
+                return LocalReply("حاضر، راجع.", PhoneAction("CONTROL_BACK", JSONObject()), RobotMood.NEUTRAL)
+            text in setOf("الرئيسيه", "الرئيسية", "الشاشه الرئيسيه", "هوم", "home") ->
+                return LocalReply("حاضر، على الرئيسية.", PhoneAction("CONTROL_HOME", JSONObject()), RobotMood.NEUTRAL)
+            text in setOf("التطبيقات الاخيره", "الأخيرة", "الاخيره", "recents") ->
+                return LocalReply("حاضر، دي التطبيقات الأخيرة.", PhoneAction("CONTROL_RECENTS", JSONObject()), RobotMood.NEUTRAL)
+            text in setOf("مرر لتحت", "نزل لتحت", "اسكرول لتحت", "scroll down") ->
+                return LocalReply("حاضر، بنزّل.", PhoneAction("CONTROL_SCROLL_DOWN", JSONObject()), RobotMood.NEUTRAL)
+            text in setOf("مرر لفوق", "طلع لفوق", "اسكرول لفوق", "scroll up") ->
+                return LocalReply("حاضر، بطلّع.", PhoneAction("CONTROL_SCROLL_UP", JSONObject()), RobotMood.NEUTRAL)
+        }
+        Regex("""^(?:دوس|اضغط|كليك)\s+(?:على\s+)?(.+)$""").find(text)?.let { m ->
+            val target = m.groupValues[1].trim()
+            if (target.isNotBlank()) {
+                val dangerous = com.kaeni.assistant.actions.AppNicknames.isDangerousLabel(target)
+                return if (dangerous) {
+                    LocalReply(
+                        "«$target» دي خطوة مؤثرة يا صاحبي، مش هدوسها من غير تأكيدك الصريح. قول «أكد دوس على $target» لو متأكد؟",
+                        mood = RobotMood.CURIOUS
+                    )
+                } else {
+                    LocalReply("حاضر، بدوس على $target.", PhoneAction("CONTROL_CLICK_TEXT", JSONObject().put("text", target)), RobotMood.NEUTRAL)
+                }
+            }
+        }
+        Regex("""^اكد\s+دوس\s+(?:على\s+)?(.+)$""").find(text)?.let { m ->
+            val target = m.groupValues[1].trim()
+            if (target.isNotBlank()) {
+                return LocalReply(
+                    "تمام، بدوس على $target زي ما أكدت.",
+                    PhoneAction("CONTROL_CLICK_TEXT", JSONObject().put("text", target).put("confirmed", true)),
+                    RobotMood.NEUTRAL
+                )
+            }
+        }
+        Regex("""^(?:اكتب|اكتبلي)\s+(.+)$""").find(rawText.trim())?.let { m ->
+            val toType = m.groupValues[1].trim()
+            // «اكتب عندك» is the notes command, handled elsewhere.
+            if (toType.isNotBlank() && !normalize(toType).startsWith("عندك")) {
+                return LocalReply("حاضر، بكتبها في الخانة المفتوحة.", PhoneAction("CONTROL_TYPE_TEXT", JSONObject().put("text", toType)), RobotMood.NEUTRAL)
+            }
+        }
+        return null
+    }
+
+    /** Structured memory: forget / recall-by-topic / summary. */
+    private fun structuredMemoryReply(rawText: String, text: String): LocalReply? {
+        Regex("""^(?:انسى|انس|انسَ)\s+(.+)$""").find(text)?.let { m ->
+            val q = m.groupValues[1].trim()
+            if (q.isNotBlank()) {
+                return LocalReply(
+                    "حاضر، بنسى اللي يخص «$q» من ذاكرتي المنظمة.",
+                    PhoneAction("FORGET_STRUCTURED", JSONObject().put("text", q)),
+                    RobotMood.NEUTRAL
+                )
+            }
+        }
+        if (text in setOf("ذاكرتك المنظمه", "ذاكرتك المنظمة", "فاكر ايه في ذاكرتك المنظمه")) {
+            val summary = runCatching { StructuredMemory.spokenSummary() }.getOrDefault("")
+            return LocalReply(summary.ifBlank { "ذاكرتي المنظمة لسه فاضية يا صاحبي." }, mood = RobotMood.HAPPY)
+        }
+        Regex("""^(?:فاكر ايه عن|انت فاكر ايه عن|فاكر حاجه عن)\s+(.+?)[؟?]*$""").find(text)?.let { m ->
+            val q = m.groupValues[1].trim()
+            val hits = runCatching { StructuredMemory.search(q, 5) }.getOrDefault(emptyList())
+            return LocalReply(
+                if (hits.isEmpty()) "مش فاكر حاجة محفوظة عن «$q» يا صاحبي."
+                else "فاكر عن «$q»: " + hits.joinToString("، و") { it.text } + ".",
+                mood = RobotMood.HAPPY
+            )
+        }
+        return null
+    }
 }

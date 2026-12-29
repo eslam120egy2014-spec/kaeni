@@ -1,14 +1,27 @@
 package com.kaeni.assistant.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateIntOffsetAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +30,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
@@ -26,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,11 +49,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -46,7 +64,9 @@ import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.KaeniUiState
 import com.kaeni.assistant.model.RobotState
 import com.kaeni.assistant.ui.components.RobotFace
+import com.kaeni.assistant.ui.theme.ErrorAmber
 import com.kaeni.assistant.ui.theme.OledBlack
+import com.kaeni.assistant.ui.theme.SurfaceElevated
 import com.kaeni.assistant.ui.theme.TextPrimary
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
@@ -54,13 +74,11 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Pure-black Always-On-Display desk screen: clock, date and the robot
- * face only. No buttons, hints, pills or captions on the desk.
- * Tap anywhere to wake & listen (or stop while active), with subtle haptics.
- * Long-press anywhere opens Settings; a faint gear also fades in for
- * a few seconds after a tap, then disappears again.
- * When a Pomodoro focus session is active, a razor-thin arc and subtle
- * remaining time appear right beside the face.
+ * Pure-black Always-On-Display desk screen: clock, date and living robot
+ * face on pure OLED black. Clean when sleeping, smoothly animated status
+ * pill & captions when interacting.
+ * Tap anywhere to wake & listen (or stop while active), with haptics + bounce.
+ * Long-press anywhere opens Settings; a faint gear also fades in briefly after a tap.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -76,7 +94,7 @@ fun KaeniScreen(
     val isSleeping = uiState.robotState == RobotState.SLEEPING
     val haptic = LocalHapticFeedback.current
 
-    // Update clock cleanly every second boundary
+    // Update clock cleanly on every second boundary
     var currentTimeMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -86,10 +104,42 @@ fun KaeniScreen(
         }
     }
 
-    val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.US) }
+    val hourFormat = remember { SimpleDateFormat("HH", Locale.US) }
+    val minuteFormat = remember { SimpleDateFormat("mm", Locale.US) }
     val dateFormat = remember { SimpleDateFormat("EEEE d MMMM", Locale("ar", "EG")) }
-    val clockText = remember(currentTimeMs / 60_000L) { timeFormat.format(Date(currentTimeMs)) }
+    val hourText = remember(currentTimeMs / 60_000L) { hourFormat.format(Date(currentTimeMs)) }
+    val minuteText = remember(currentTimeMs / 60_000L) { minuteFormat.format(Date(currentTimeMs)) }
     val dateText = remember(currentTimeMs / 60_000L) { dateFormat.format(Date(currentTimeMs)) }
+
+    val pulseTransition = rememberInfiniteTransition(label = "aod_pulse")
+    val colonAlpha by pulseTransition.animateFloat(
+        initialValue = 0.90f,
+        targetValue = 0.30f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "colonAlpha"
+    )
+    val wakeDotAlpha by pulseTransition.animateFloat(
+        initialValue = 0.16f,
+        targetValue = 0.50f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2000, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "wakeDotAlpha"
+    )
+
+    // Spring tap pulse: fires on tap AND when waking from sleep
+    var tapPulseKey by remember { mutableIntStateOf(0) }
+    var previousState by remember { mutableStateOf(uiState.robotState) }
+    LaunchedEffect(uiState.robotState) {
+        if (previousState == RobotState.SLEEPING && uiState.robotState == RobotState.LISTENING) {
+            tapPulseKey++
+        }
+        previousState = uiState.robotState
+    }
 
     // Subtle OLED burn-in protection shift every 60 seconds while sleeping
     var burnInOffset by remember { mutableStateOf(IntOffset.Zero) }
@@ -121,7 +171,7 @@ fun KaeniScreen(
     )
 
     val clockAlpha by animateFloatAsState(
-        targetValue = if (isSleeping) 0.42f else 0.92f,
+        targetValue = if (isSleeping) 0.44f else 0.94f,
         animationSpec = tween(600),
         label = "clockAlpha"
     )
@@ -135,7 +185,7 @@ fun KaeniScreen(
         }
     }
     val gearAlpha by animateFloatAsState(
-        targetValue = if (gearVisible) 0.45f else 0f,
+        targetValue = if (gearVisible) 0.48f else 0f,
         animationSpec = tween(500),
         label = "gearAlpha"
     )
@@ -153,11 +203,10 @@ fun KaeniScreen(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         gearVisible = true
-                        if (!hasMicPermission) {
-                            onRequestMicPermission()
-                        } else {
-                            onFaceTap()
-                        }
+                        tapPulseKey++
+                        // Delegate directly to onFaceTap so pendingAfterMic
+                        // always wakes Kaeni right after granting mic permission.
+                        onFaceTap()
                     },
                     onLongClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -168,28 +217,51 @@ fun KaeniScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 24.dp, vertical = 56.dp)
+                    .padding(horizontal = 24.dp, vertical = 52.dp)
                     .offset { animatedOffset },
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Clock & date
+                // Clock & date with subtle breathing colon
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .padding(top = 18.dp)
                         .alpha(clockAlpha)
                 ) {
-                    Text(
-                        text = clockText,
-                        color = TextPrimary,
-                        fontSize = 58.sp,
-                        fontWeight = FontWeight.ExtraLight,
-                        letterSpacing = 2.sp
-                    )
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = hourText,
+                                color = TextPrimary,
+                                fontSize = 60.sp,
+                                fontWeight = FontWeight.ExtraLight,
+                                letterSpacing = 1.sp
+                            )
+                            Text(
+                                text = ":",
+                                color = accentColor,
+                                fontSize = 54.sp,
+                                fontWeight = FontWeight.ExtraLight,
+                                modifier = Modifier
+                                    .padding(horizontal = 2.dp)
+                                    .alpha(if (isSleeping) 0.65f else colonAlpha)
+                            )
+                            Text(
+                                text = minuteText,
+                                color = TextPrimary,
+                                fontSize = 60.sp,
+                                fontWeight = FontWeight.ExtraLight,
+                                letterSpacing = 1.sp
+                            )
+                        }
+                    }
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = dateText,
-                        color = TextPrimary.copy(alpha = 0.68f),
+                        color = TextPrimary.copy(alpha = 0.66f),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Normal
                     )
@@ -201,7 +273,7 @@ fun KaeniScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .widthIn(max = 360.dp),
+                        .widthIn(max = 370.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     RobotFace(
@@ -213,51 +285,145 @@ fun KaeniScreen(
                         focusProgress = uiState.focusProgress,
                         focusIsBreak = uiState.focusIsBreak,
                         circadianNightTint = settings.circadianNightTintEnabled,
-                        style = settings.faceStyle
+                        style = settings.faceStyle,
+                        tapPulseKey = tapPulseKey
                     )
                 }
 
-                // Whisper countdown only while a Pomodoro focus session is actively running
-                if (uiState.focusActive && uiState.focusRemainingLabel.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = (if (uiState.focusIsBreak) "راحة " else "تركيز ") + uiState.focusRemainingLabel,
-                        color = accentColor.copy(alpha = 0.58f),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Light,
-                        letterSpacing = 1.sp
-                    )
+                // Sleek Pomodoro focus/break badge
+                AnimatedVisibility(
+                    visible = uiState.focusActive && uiState.focusRemainingLabel.isNotBlank(),
+                    enter = fadeIn(tween(300)),
+                    exit = fadeOut(tween(300))
+                ) {
+                    val pillColor = if (uiState.focusIsBreak) Color(0xFF9BE8C3) else accentColor
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .padding(top = 12.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(pillColor.copy(alpha = 0.10f))
+                            .border(1.dp, pillColor.copy(alpha = 0.30f), RoundedCornerShape(50))
+                            .padding(horizontal = 14.dp, vertical = 5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(pillColor)
+                        )
+                        Text(
+                            text = (if (uiState.focusIsBreak) "راحة " else "تركيز ") + uiState.focusRemainingLabel,
+                            color = pillColor.copy(alpha = 0.90f),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.8.sp
+                        )
+                    }
                 }
 
-                if (settings.showCaptions &&
-                    (uiState.lastReplyText.isNotBlank() ||
-                        uiState.partialTranscript.isNotBlank() ||
-                        uiState.errorMessage.isNotBlank())
+                // Subtle active state pill (hidden when sleeping for pure OLED calm)
+                AnimatedVisibility(
+                    visible = uiState.statusLabel.isNotBlank() && !isSleeping,
+                    enter = fadeIn(tween(260)) + slideInVertically(tween(260)) { it / 3 },
+                    exit = fadeOut(tween(240))
                 ) {
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Text(
-                        text = uiState.errorMessage.ifBlank {
-                            uiState.partialTranscript.ifBlank { uiState.lastReplyText }
-                        },
-                        color = TextPrimary.copy(alpha = 0.82f),
-                        fontSize = 16.sp,
-                        lineHeight = 23.sp,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 12.dp)
-                    )
+                    val pillTint = if (uiState.robotState == RobotState.ERROR) ErrorAmber else accentColor
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier
+                            .padding(top = 12.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(pillTint.copy(alpha = 0.10f))
+                            .border(1.dp, pillTint.copy(alpha = 0.25f), RoundedCornerShape(50))
+                            .padding(horizontal = 13.dp, vertical = 5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(pillTint)
+                        )
+                        Text(
+                            text = uiState.statusLabel,
+                            color = pillTint.copy(alpha = 0.92f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                 }
-                if (uiState.statusLabel.isNotBlank() &&
-                    uiState.robotState != RobotState.SLEEPING
+
+                // Clean animated captions (visible when interacting or on error)
+                val captionText = when {
+                    uiState.robotState == RobotState.ERROR && uiState.errorMessage.isNotBlank() ->
+                        uiState.errorMessage
+                    !isSleeping && uiState.partialTranscript.isNotBlank() ->
+                        uiState.partialTranscript
+                    !isSleeping && uiState.lastReplyText.isNotBlank() ->
+                        uiState.lastReplyText
+                    else -> ""
+                }
+                AnimatedVisibility(
+                    visible = settings.showCaptions && captionText.isNotBlank(),
+                    enter = fadeIn(tween(280)) + slideInVertically(tween(280)) { it / 4 },
+                    exit = fadeOut(tween(320)) + slideOutVertically(tween(280)) { it / 4 }
                 ) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = uiState.statusLabel,
-                        color = accentColor.copy(alpha = 0.65f),
-                        fontSize = 13.sp
-                    )
+                    val isErr = uiState.robotState == RobotState.ERROR
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .padding(top = 14.dp, start = 10.dp, end = 10.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(
+                                if (isErr) ErrorAmber.copy(alpha = 0.08f)
+                                else SurfaceElevated.copy(alpha = 0.55f)
+                            )
+                            .border(
+                                1.dp,
+                                if (isErr) ErrorAmber.copy(alpha = 0.28f)
+                                else accentColor.copy(alpha = 0.14f),
+                                RoundedCornerShape(18.dp)
+                            )
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                    ) {
+                        if (!isErr &&
+                            uiState.robotState == RobotState.THINKING &&
+                            uiState.lastUserText.isNotBlank()
+                        ) {
+                            Text(
+                                text = "«${uiState.lastUserText}»",
+                                color = accentColor.copy(alpha = 0.65f),
+                                fontSize = 12.sp,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                        }
+                        Text(
+                            text = captionText,
+                            color = if (isErr) ErrorAmber else TextPrimary.copy(alpha = 0.90f),
+                            fontSize = 15.sp,
+                            lineHeight = 23.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.weight(1f))
+            }
+
+            // Ultra-dim OLED breathing micro-dot confirming wake-word is active while sleeping
+            if (isSleeping && uiState.isWakeListening) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(22.dp)
+                        .size(7.dp)
+                        .alpha(wakeDotAlpha)
+                        .clip(CircleShape)
+                        .background(accentColor)
+                )
             }
 
             // Faint settings gear, only for a few seconds after a tap

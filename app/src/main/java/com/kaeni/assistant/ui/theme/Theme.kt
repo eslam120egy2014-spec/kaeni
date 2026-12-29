@@ -18,9 +18,11 @@ val ErrorAmber = Color(0xFFFFC98B)
 val AccentOptions = listOf(
     "#F2F7FA" to "ثلجي",
     "#CBE4FF" to "سماوي",
+    "#7AD7FF" to "نيون",
     "#FFEBD2" to "دافي",
     "#D9F5EC" to "نعناعي",
-    "#E4DBFF" to "لافندر"
+    "#E4DBFF" to "لافندر",
+    "#FFC0D9" to "وردي"
 )
 
 fun parseHexColor(hex: String, fallback: Color = DefaultIceWhite): Color {
@@ -55,4 +57,3 @@ fun KaeniTheme(
         content = content
     )
 }
-

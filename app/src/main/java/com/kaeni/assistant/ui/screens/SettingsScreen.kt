@@ -970,14 +970,85 @@ fun SettingsScreen(
                     )
                 }
 
-                // Face shape picker with live previews (drawn in code).
-                SettingsCard(title = "شكل وش كائني") {
+                // Face shape picker with interactive live hero preview (drawn in code).
+                SettingsCard(title = "شكل وش كائني والأنيميشن") {
                     Text(
-                        text = "اختار شكل الوش، وكل الأشكال بتشتغل مع التعبيرات وقوس التركيز ولون الليل. اختيارك بيتحفظ ومش بيتمسح مع التحديث.",
+                        text = "اختار شكل الوش وجرّب أنيميشن كل حالة وتعبيراته لايف هنا. اختيارك بيتحفظ ومش بيتمسح مع التحديث.",
                         color = TextSecondary,
                         fontSize = 12.sp,
                         lineHeight = 17.sp
                     )
+                    var previewState by remember { mutableStateOf(RobotState.LISTENING) }
+                    var previewMood by remember { mutableStateOf(RobotMood.HAPPY) }
+                    var previewTapKey by remember { mutableStateOf(0) }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(172.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(OledBlack)
+                            .border(1.dp, accentColor.copy(alpha = 0.22f), RoundedCornerShape(16.dp))
+                            .clickable { previewTapKey++ }
+                            .padding(horizontal = 24.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        RobotFace(
+                            state = previewState,
+                            accentColor = accentColor,
+                            rmsLevel = when (previewState) {
+                                RobotState.SPEAKING -> 0.72f
+                                RobotState.LISTENING -> 0.42f
+                                else -> 0f
+                            },
+                            mood = previewMood,
+                            style = settings.faceStyle,
+                            circadianNightTint = settings.circadianNightTintEnabled,
+                            tapPulseKey = previewTapKey
+                        )
+                    }
+
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val presets = listOf(
+                            Triple("نايم", RobotState.SLEEPING, RobotMood.NEUTRAL),
+                            Triple("بيسمع", RobotState.LISTENING, RobotMood.NEUTRAL),
+                            Triple("بيفكر", RobotState.THINKING, RobotMood.CURIOUS),
+                            Triple("بيتكلم", RobotState.SPEAKING, RobotMood.HAPPY),
+                            Triple("بيضحك", RobotState.SPEAKING, RobotMood.LAUGHING),
+                            Triple("حب", RobotState.SPEAKING, RobotMood.LOVE),
+                            Triple("مستغرب", RobotState.LISTENING, RobotMood.SURPRISED),
+                            Triple("خطأ", RobotState.ERROR, RobotMood.SAD)
+                        )
+                        presets.forEach { (label, st, md) ->
+                            val active = previewState == st && previewMood == md
+                            FilterChip(
+                                selected = active,
+                                onClick = {
+                                    previewState = st
+                                    previewMood = md
+                                    previewTapKey++
+                                },
+                                label = { Text(label, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = accentColor.copy(alpha = 0.22f),
+                                    selectedLabelColor = accentColor,
+                                    containerColor = SurfaceElevated,
+                                    labelColor = TextSecondary
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = active,
+                                    selectedBorderColor = accentColor.copy(alpha = 0.7f),
+                                    borderColor = BorderSubtle
+                                )
+                            )
+                        }
+                    }
+
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -999,6 +1070,7 @@ fun SettingsScreen(
                                     )
                                     .clickable {
                                         onUpdateSettings { it.copy(faceStyle = style) }
+                                        previewTapKey++
                                     }
                                     .padding(8.dp)
                             ) {
@@ -1011,10 +1083,10 @@ fun SettingsScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     RobotFace(
-                                        state = RobotState.LISTENING,
+                                        state = previewState,
                                         accentColor = accentColor,
-                                        rmsLevel = 0.25f,
-                                        mood = RobotMood.HAPPY,
+                                        rmsLevel = if (previewState == RobotState.SPEAKING) 0.5f else 0.25f,
+                                        mood = previewMood,
                                         style = style
                                     )
                                 }

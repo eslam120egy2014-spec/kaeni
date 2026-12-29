@@ -49,9 +49,10 @@ object AiClient {
     private const val CONNECT_TIMEOUT_MS = 12_000
     private const val READ_TIMEOUT_MS = 28_000
 
-    // Zero-cost tuning: short spoken replies, tiny sent history.
-    // A 1-2 sentence Egyptian reply + optional mood/action tag fits in 180.
-    private const val MAX_OUTPUT_TOKENS = 180
+    // Short spoken replies; enough headroom so reasoning models
+    // (gpt-oss / openrouter/free / Gemini 3.x) never exhaust the budget
+    // before emitting the actual Arabic reply.
+    private const val MAX_OUTPUT_TOKENS = 420
     // Only the last exchange, truncated: history was quietly burning
     // input tokens on every single request.
     private const val MAX_HISTORY_SENT = 2
@@ -278,13 +279,16 @@ object AiClient {
             val sawLimit = fullChain.any {
                 providerCooldownReason[it.cooldownKey] == 429
             }
-            return@withContext AiResult.Success(
-                reply = if (sawLimit) {
-                    "أنا تعبت شوية وخلصت طاقتي النهاردة يا صاحبي، جربني بعد شوية."
-                } else {
-                    "دماغي مش راضية تشتغل دلوقتي يا صاحبي، جربني كمان شوية."
-                },
-                mood = RobotMood.SLEEPY
+            val sawAuth = fullChain.any {
+                val r = providerCooldownReason[it.cooldownKey]
+                r == 401 || r == 403 || r == 404
+            }
+            return@withContext AiResult.Error(
+                when {
+                    sawLimit -> "أنا تعبت شوية وخلصت طاقتي النهاردة يا صاحبي (429)، جربني بعد شوية."
+                    sawAuth -> "مفتاح الذكاء الاصطناعي أو اسم النموذج محتاج مراجعة في الإعدادات يا صاحبي."
+                    else -> "دماغي مش راضية تشتغل دلوقتي يا صاحبي، جربني كمان شوية."
+                }
             )
         }
 
@@ -366,18 +370,14 @@ object AiClient {
                 lastError = AiResult.Error("حصلت مشكلة في الاتصال: ${e.localizedMessage ?: "خطأ غير معروف"}")
             }
         }
-        if (reportErrors) {
-            return@withContext lastError
-                ?: AiResult.Error("كل المزودين مش بيردوا دلوقتي، جرب بعد شوية.")
-        }
-        AiResult.Success(
-            reply = if (sawLimit) {
-                "أنا تعبت شوية وخلصت طاقتي النهاردة يا صاحبي، جربني بعد شوية."
-            } else {
-                "دماغي مش راضية تشتغل دلوقتي يا صاحبي، جربني كمان شوية."
-            },
-            mood = RobotMood.SLEEPY
-        )
+        return@withContext lastError
+            ?: AiResult.Error(
+                if (sawLimit) {
+                    "أنا تعبت شوية وخلصت طاقتي النهاردة يا صاحبي (429)، جربني بعد شوية."
+                } else {
+                    "دماغي مش راضية تشتغل دلوقتي يا صاحبي، جربني كمان شوية."
+                }
+            )
     }
 
     private fun counterName(target: BrainTarget): String = when {
@@ -428,7 +428,7 @@ object AiClient {
             val raw = callOpenAiCompatible(
                 settings, target, emptyList(),
                 "قولي أهلاً بالعامية المصرية في جملة قصيرة جداً.",
-                maxTokens = 32,
+                maxTokens = 120,
                 onResponse = {
                     UsageCounter.record(counterName(target))
                 }
@@ -585,7 +585,8 @@ object AiClient {
         )
 
         val effectiveSystem = buildEffectiveSystemPrompt(settings, userPrompt, batteryPercent, isCharging)
-        val body = JSONObject().apply {
+        val useMinimalThinking = model.startsWith("gemini-3")
+        fun buildGeminiBody(includeThinking: Boolean): JSONObject = JSONObject().apply {
             if (effectiveSystem.isNotBlank()) {
                 put(
                     "system_instruction",
@@ -596,22 +597,37 @@ object AiClient {
                 )
             }
             put("contents", contents)
-            // Kaeni speaks one or two sentences; a tight cap keeps every
-            // reply cheap on the free quota. Omit custom temperature so
-            // newer Gemini models never reject or ignore it.
-            put(
-                "generationConfig",
-                JSONObject().put("maxOutputTokens", MAX_OUTPUT_TOKENS)
-            )
+            val genConfig = JSONObject().put("maxOutputTokens", MAX_OUTPUT_TOKENS)
+            if (includeThinking) {
+                genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
+            }
+            put("generationConfig", genConfig)
         }
 
-        val responseText = postJson(
-            urlStr = endpoint,
-            headers = mapOf("x-goog-api-key" to target.apiKey),
-            payload = body.toString(),
-            timeoutMs = timeoutMs,
-            onResponse = onResponse
-        )
+        val responseText = try {
+            postJson(
+                urlStr = endpoint,
+                headers = mapOf("x-goog-api-key" to target.apiKey),
+                payload = buildGeminiBody(includeThinking = useMinimalThinking).toString(),
+                timeoutMs = timeoutMs,
+                onResponse = onResponse
+            )
+        } catch (e: HttpStatusException) {
+            if (useMinimalThinking && e.code == 400 &&
+                (e.body.contains("thinking", ignoreCase = true) ||
+                    e.body.contains("Unknown name", ignoreCase = true))
+            ) {
+                postJson(
+                    urlStr = endpoint,
+                    headers = mapOf("x-goog-api-key" to target.apiKey),
+                    payload = buildGeminiBody(includeThinking = false).toString(),
+                    timeoutMs = timeoutMs,
+                    onResponse = onResponse
+                )
+            } else {
+                throw e
+            }
+        }
 
         val json = JSONObject(responseText)
         val promptBlock = json.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
@@ -683,11 +699,17 @@ object AiClient {
                 .put("content", userPrompt)
         )
 
-        val body = JSONObject()
+        val useLowReasoning = model.contains("gpt-oss", ignoreCase = true)
+        fun buildOpenAiBody(includeReasoningEffort: Boolean): JSONObject = JSONObject()
             .put("model", model)
             .put("messages", messages)
             .put("temperature", 0.7)
             .put("max_tokens", maxTokens)
+            .apply {
+                if (includeReasoningEffort) {
+                    put("reasoning_effort", "low")
+                }
+            }
 
         val headers = buildMap {
             put("Authorization", "Bearer ${target.apiKey}")
@@ -696,22 +718,70 @@ object AiClient {
             }
         }
 
-        val responseText = postJson(
-            urlStr = endpoint,
-            headers = headers,
-            payload = body.toString(),
-            timeoutMs = timeoutMs,
-            onResponse = onResponse
-        )
+        val responseText = try {
+            postJson(
+                urlStr = endpoint,
+                headers = headers,
+                payload = buildOpenAiBody(includeReasoningEffort = useLowReasoning).toString(),
+                timeoutMs = timeoutMs,
+                onResponse = onResponse
+            )
+        } catch (e: HttpStatusException) {
+            if (useLowReasoning && e.code == 400 &&
+                e.body.contains("reasoning", ignoreCase = true)
+            ) {
+                postJson(
+                    urlStr = endpoint,
+                    headers = headers,
+                    payload = buildOpenAiBody(includeReasoningEffort = false).toString(),
+                    timeoutMs = timeoutMs,
+                    onResponse = onResponse
+                )
+            } else {
+                throw e
+            }
+        }
 
         val json = JSONObject(responseText)
-        val choices = json.optJSONArray("choices") ?: return ""
-        if (choices.length() == 0) return ""
-        return choices.getJSONObject(0)
-            .optJSONObject("message")
-            ?.optString("content")
-            .orEmpty()
-            .trim()
+        val choices = json.optJSONArray("choices")
+            ?: throw EmptyResponseException("النموذج ماردّش باختيارات نصية.")
+        if (choices.length() == 0) {
+            throw EmptyResponseException("النموذج رجّع رد فاضي.")
+        }
+        val first = choices.getJSONObject(0)
+        val finishReason = first.optString("finish_reason").orEmpty()
+        val messageObj = first.optJSONObject("message")
+        val contentText = extractOpenAiMessageText(messageObj)
+        if (contentText.isBlank()) {
+            val detail = if (finishReason.isNotBlank()) " ($finishReason)" else ""
+            throw EmptyResponseException("النموذج رجّع رد فاضي$detail.")
+        }
+        return contentText
+    }
+
+    internal fun extractOpenAiMessageText(messageObj: JSONObject?): String {
+        if (messageObj == null) return ""
+        val raw = messageObj.opt("content")
+        return when (raw) {
+            is String -> raw.trim()
+            is JSONArray -> {
+                val sb = StringBuilder()
+                for (i in 0 until raw.length()) {
+                    val part = raw.opt(i)
+                    val text = when (part) {
+                        is String -> part
+                        is JSONObject -> part.optString("text").orEmpty()
+                        else -> ""
+                    }
+                    if (text.isNotBlank()) {
+                        if (sb.isNotEmpty()) sb.append(' ')
+                        sb.append(text.trim())
+                    }
+                }
+                sb.toString().trim()
+            }
+            else -> ""
+        }
     }
 
     private fun getJson(

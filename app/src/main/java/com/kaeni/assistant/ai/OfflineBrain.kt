@@ -174,10 +174,12 @@ object OfflineBrain {
             // Cancelling the caller disconnects the socket so a
             // blocked read stops now, not at the read timeout.
             val downloadJob = currentCoroutineContext()[Job]
-            val cancelHandle = downloadJob?.invokeOnCancellation {
-                try {
-                    connection?.disconnect()
-                } catch (_: Throwable) {
+            val cancelHandle = downloadJob?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) {
+                    try {
+                        connection?.disconnect()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
             try {

@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import com.kaeni.assistant.data.MemoryStore
 import com.kaeni.assistant.model.ChatMessage
@@ -238,10 +239,12 @@ object MasryBrain {
             val downloadJob = currentCoroutineContext()[Job]
             // Cancelling the caller disconnects the socket so a
             // blocked read stops now, not at the read timeout.
-            val cancelHandle = downloadJob?.invokeOnCancellation {
-                try {
-                    connection?.disconnect()
-                } catch (_: Throwable) {
+            val cancelHandle = downloadJob?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) {
+                    try {
+                        connection?.disconnect()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
             try {
@@ -753,7 +756,7 @@ object MasryBrain {
             val fd = fdToClose
             if (fd != null) {
                 try {
-                    android.os.ParcelFileDescriptor.adoptFd(fd).close()
+                    ParcelFileDescriptor.adoptFd(fd).close()
                 } catch (_: Throwable) {
                 }
             }

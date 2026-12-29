@@ -18,6 +18,10 @@ import com.kaeni.assistant.data.MemoryStore
 import com.kaeni.assistant.data.NotificationInbox
 import com.kaeni.assistant.data.QuickNotesStore
 import com.kaeni.assistant.data.ReminderStore
+import com.kaeni.assistant.data.ActionLog
+import com.kaeni.assistant.data.StructuredMemory
+import com.kaeni.assistant.ai.BrainCore
+import com.kaeni.assistant.service.KaeniAccessibilityService
 import com.kaeni.assistant.home.HomeAssistantClient
 import com.kaeni.assistant.model.RobotMood
 import com.kaeni.assistant.util.ArabicText
@@ -175,6 +179,8 @@ object PhoneActionExecutor {
     }
 
     fun execute(context: Context, action: PhoneAction): ActionResult {
+        // Local action log: type only, never screen content or secrets.
+        runCatching { ActionLog.init(context); ActionLog.log(action.type) }
         return try {
             when (action.type) {
                 "OPEN_APP" -> openApp(context, action.json.optString("app"))
@@ -231,9 +237,48 @@ object PhoneActionExecutor {
                     val fact = action.json.optString("text").trim()
                     when {
                         fact.isBlank() -> ActionResult.Failed("مفيش حاجة أحفظها.")
-                        MemoryStore.remember(fact) ->
-                            ActionResult.Executed("اتحفظت في الذاكرة")
-                        else -> ActionResult.Executed("موجودة في الذاكرة أصلاً")
+                        BrainCore.isSensitiveToRemember(fact) ->
+                            ActionResult.Failed("دي معلومة حساسة يا صاحبي، مش هحفظها عندي عشان أمانك.")
+                        else -> {
+                            StructuredMemory.init(context)
+                            StructuredMemory.remember(fact)
+                            if (MemoryStore.remember(fact)) {
+                                ActionResult.Executed("اتحفظت في الذاكرة")
+                            } else {
+                                ActionResult.Executed("موجودة في الذاكرة أصلاً")
+                            }
+                        }
+                    }
+                }
+                "FORGET_STRUCTURED" -> {
+                    StructuredMemory.init(context)
+                    val q = action.json.optString("text").trim()
+                    val n = if (q.isBlank()) 0 else StructuredMemory.forgetMatching(q)
+                    if (n > 0) ActionResult.Executed("نسيت $n حاجة من ذاكرتي المنظمة")
+                    else ActionResult.Failed("ملقتش حاجة مطابقة أنساها يا صاحبي.")
+                }
+                "CONTROL_BACK", "CONTROL_HOME", "CONTROL_RECENTS",
+                "CONTROL_SCROLL_DOWN", "CONTROL_SCROLL_UP",
+                "CONTROL_CLICK_TEXT", "CONTROL_TYPE_TEXT" -> {
+                    if (!KaeniAccessibilityService.isEnabled()) {
+                        ActionResult.Failed("خدمة التحكم الأعمق مش مفعّلة يا صاحبي. فعّلها من إعدادات كائني قسم التحكم الأعمق.")
+                    } else {
+                        val ok = when (action.type) {
+                            "CONTROL_BACK" -> KaeniAccessibilityService.pressBack()
+                            "CONTROL_HOME" -> KaeniAccessibilityService.pressHome()
+                            "CONTROL_RECENTS" -> KaeniAccessibilityService.pressRecents()
+                            "CONTROL_SCROLL_DOWN" -> KaeniAccessibilityService.scrollForward()
+                            "CONTROL_SCROLL_UP" -> KaeniAccessibilityService.scrollBackward()
+                            "CONTROL_CLICK_TEXT" -> KaeniAccessibilityService.clickByText(
+                                action.json.optString("text"),
+                                allowDangerous = action.json.optBoolean("confirmed", false)
+                            )
+                            else -> KaeniAccessibilityService.typeIntoFocused(
+                                action.json.optString("text")
+                            )
+                        }
+                        if (ok) ActionResult.Executed("اتنفذ التحكم: ${action.type}")
+                        else ActionResult.Failed("معرفتش أنفذها على الشاشة دي يا صاحبي، يمكن العنصر مش ظاهر أو الشاشة حساسة.")
                     }
                 }
                 "SET_USER_NAME" -> {

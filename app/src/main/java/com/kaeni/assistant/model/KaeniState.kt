@@ -46,7 +46,10 @@ enum class FaceStyle(val label: String) {
     OWL("بومة"),
     MOON("هلال"),
     MINIMAL("عيون بسيطة"),
-    SUN("شمس")
+    SUN("شمس"),
+    ORB("نواة ذكية"),
+    CYBER("سايبر"),
+    GHOST("طيف لطيف")
 }
 
 enum class AiProvider(val displayName: String, val defaultModel: String, val defaultBaseUrl: String) {
