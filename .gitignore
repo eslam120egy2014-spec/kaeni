@@ -18,3 +18,9 @@ local.properties
 captures/
 .externalNativeBuild/
 .cxx/
+
+# Robolectric android-all provisioned by acceptance gate
+.robolectric-deps/
+.kotlin/
+
+__pycache__/

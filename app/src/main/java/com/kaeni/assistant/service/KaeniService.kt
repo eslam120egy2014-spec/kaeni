@@ -192,6 +192,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private var focusTickerJob: Job? = null
     @Volatile private var isTtsReady = false
     @Volatile private var ttsArabicAvailable = false
+    @Volatile private var ttsIsEgyptian = false
+    @Volatile private var currentDeviceUtteranceText: String? = null
+    @Volatile private var currentDeviceUtteranceGen: Long = -1L
     @Volatile private var ttsReinitTried = false
     @Volatile private var isDestroyed = false
     @Volatile private var foregroundStarted = false
@@ -239,6 +242,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private var morningGreetingRunnable: Runnable? = null
     private var awaitingMorningAnswerUntilMs = 0L
     private var pendingAfterSpeech: (() -> Unit)? = null
+    private val reminderQueue = ArrayDeque<Pair<String, Long>>()
+    private var reminderSpeechActive = false
+    private var reminderSpeechWatchdog: Runnable? = null
     private var offlineBrainDownloadJob: Job? = null
     private var lastAutoFollowUpAtMs = 0L
 
@@ -1128,7 +1134,22 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
      */
     @Suppress("DEPRECATION")
     private fun wakeScreenIfLocked() {
-        if (!settingsRepo.settings.value.wakeScreenOnCall) return
+        val keyguard = getSystemService(android.app.KeyguardManager::class.java)
+        val decision = WakeFaceGate.decide(
+            wakeScreenOnCall = settingsRepo.settings.value.wakeScreenOnCall,
+            screenInteractive = powerManager.isInteractive,
+            keyguardLocked = keyguard?.isKeyguardLocked == true
+        )
+        if (decision != WakeFaceGate.Decision.LAUNCH_FACE) {
+            // Unlocked phone in his hand: listen and reply, but never
+            // throw the face over what he is doing. The old gate used
+            // time since he last talked to Kaeni, which says nothing
+            // about phone use, so false wakes still opened the app.
+            if (decision == WakeFaceGate.Decision.LISTEN_ONLY) {
+                KaeniDiagnostics.log("wake_face_gated_unlocked_use")
+            }
+            return
+        }
         val launch = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -1136,16 +1157,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
         }
         if (powerManager.isInteractive) {
-            val keyguard = getSystemService(android.app.KeyguardManager::class.java)
-            val unlocked = keyguard?.isKeyguardLocked == false
-            val recentUse = System.currentTimeMillis() - lastInteractionTimeMs < 120_000L
-            if (unlocked && recentUse) {
-                // Active use: a borderline/false wake must not throw
-                // the face over what he is doing. Listening and the
-                // spoken reply still happen; only the launch is gated.
-                KaeniDiagnostics.log("wake_face_gated_active_use")
-                return
-            }
+            // Locked but screen on: show over the lock screen.
             try {
                 startActivity(launch)
             } catch (_: Exception) {
@@ -1232,11 +1244,14 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             }
             tts = null
             isTtsReady = false
+            ttsArabicAvailable = false
+            ttsIsEgyptian = false
             return
         }
         if (status != TextToSpeech.SUCCESS) {
             isTtsReady = false
             ttsArabicAvailable = false
+            ttsIsEgyptian = false
             KaeniDiagnostics.log("tts_init_failed", "status=$status")
             if (!ttsReinitTried) {
                 ttsReinitTried = true
@@ -1319,31 +1334,54 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 mainHandler.post {
                     if (isDestroyed || !isCurrent(utteranceId)) return@post
                     currentUtteranceId = null
+                    currentDeviceUtteranceText = null
+                    currentDeviceUtteranceGen = -1L
                     finishSpeech()
+                }
+            }
+
+            private fun handleError(utteranceId: String?) {
+                mainHandler.post {
+                    if (isDestroyed || !isCurrent(utteranceId)) return@post
+                    val text = currentDeviceUtteranceText
+                    val gen = currentDeviceUtteranceGen
+                    currentUtteranceId = null
+                    currentDeviceUtteranceText = null
+                    currentDeviceUtteranceGen = -1L
+                    KaeniDiagnostics.log("device_tts_utterance_error")
+                    // A device-TTS error after speech started must
+                    // not swallow the reply: say it with the offline
+                    // Egyptian voice when available (one-way; the
+                    // offline-failed generation guard prevents loops).
+                    if (!text.isNullOrBlank() && gen == speechGeneration &&
+                        offlineVoiceFailedGen != gen &&
+                        OfflineEgyptianVoice.isDownloaded(this@KaeniService)
+                    ) {
+                        speak(
+                            text,
+                            engineOverride = VoiceEngine.OFFLINE_MALE,
+                            afterSpeech = pendingAfterSpeech
+                        )
+                    } else {
+                        finishSpeech()
+                    }
                 }
             }
 
             @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) {
-                mainHandler.post {
-                    if (isDestroyed || !isCurrent(utteranceId)) return@post
-                    currentUtteranceId = null
-                    finishSpeech()
-                }
-            }
+            override fun onError(utteranceId: String?) = handleError(utteranceId)
 
-            override fun onError(utteranceId: String?, errorCode: Int) {
-                mainHandler.post {
-                    if (isDestroyed || !isCurrent(utteranceId)) return@post
-                    currentUtteranceId = null
-                    finishSpeech()
-                }
-            }
+            override fun onError(utteranceId: String?, errorCode: Int) =
+                handleError(utteranceId)
         })
 
         isTtsReady = true
         ttsArabicAvailable = chosen != null
-        KaeniDiagnostics.log("tts_ready", "arabic=${chosen != null}")
+        ttsIsEgyptian = chosen?.country == "EG"
+        KaeniDiagnostics.log(
+            "tts_ready",
+            "arabic=${chosen != null} egyptian=$ttsIsEgyptian"
+        )
         val label = when {
             chosen == null -> "العربية غير مثبتة بالجهاز"
             chosen.country == "EG" -> "عربي مصري (الجهاز)$chosenVoiceLabel"
@@ -1367,8 +1405,10 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         afterSpeech: (() -> Unit)? = null
     ) {
         if (isDestroyed) return
-        pendingSleepRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingSleepRunnable = null
+        if (SpeechSequencePolicy.mustCancelPendingSleep(speechStarting = true)) {
+            pendingSleepRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingSleepRunnable = null
+        }
         val settings = settingsRepo.settings.value
         val engine = engineOverride ?: settings.voiceEngine
         val gen = ++speechGeneration
@@ -1391,35 +1431,46 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         requestAudioFocus()
         scheduleSpeechWatchdog(gen, text)
 
-        if (engine == VoiceEngine.DEVICE) {
-            // Never silent, and Egyptian first: a downloaded offline
-            // Egyptian voice beats a device TTS that is not ready,
-            // has no Arabic, or only has MSA (ar-SA) — MSA reading
-            // Egyptian words is exactly «العربي بايظ في النطق».
-            val deviceIsEgyptian = KaeniStateHolder.uiState.value
-                .ttsLocaleLabel.contains("مصري")
-            if ((!isTtsReady || !ttsArabicAvailable || !deviceIsEgyptian) &&
-                OfflineEgyptianVoice.isDownloaded(this)
-            ) {
-                KaeniDiagnostics.log("speak_fallback_offline_voice")
-                speak(text, isTest, VoiceEngine.OFFLINE_MALE, afterSpeech)
+        val offlineDownloaded = OfflineEgyptianVoice.isDownloaded(this)
+        if (engine != VoiceEngine.DEVICE && !offlineDownloaded && isTest) {
+            KaeniStateHolder.update {
+                it.copy(
+                    errorMessage =
+                        "الصوت المصري الأوفلاين لسه ما اتحملش. " +
+                            "حمّله من الإعدادات الأول (حوالي ٢٧ ميجا مرة واحدة)."
+                )
+            }
+        }
+        // Never silent when a usable voice exists, and Egyptian
+        // first: SpeechEnginePolicy is the single tested decision
+        // for offline-Egyptian vs device vs text-only. A downloaded
+        // offline voice beats a device TTS that is not ready, has
+        // no Arabic, or only has MSA (ar-SA) — MSA reading Egyptian
+        // words is exactly «العربي بايظ في النطق».
+        val speechEngine = SpeechEnginePolicy.decide(
+            requested = engine,
+            offlineDownloaded = offlineDownloaded,
+            offlineFailedThisUtterance = offlineVoiceFailedGen == gen,
+            deviceReady = isTtsReady && tts != null,
+            deviceArabicAvailable = ttsArabicAvailable,
+            deviceIsEgyptian = ttsIsEgyptian
+        )
+        when (speechEngine) {
+            SpeechEnginePolicy.Engine.DEVICE -> {
+                speakWithDeviceTts(text, gen)
                 return
             }
-            speakWithDeviceTts(text, gen)
-            return
-        }
-        if (!OfflineEgyptianVoice.isDownloaded(this)) {
-            if (isTest) {
-                KaeniStateHolder.update {
-                    it.copy(
-                        errorMessage =
-                            "الصوت المصري الأوفلاين لسه ما اتحملش. " +
-                                "حمّله من الإعدادات الأول (حوالي ٢٧ ميجا مرة واحدة)."
-                    )
+            SpeechEnginePolicy.Engine.TEXT_ONLY -> {
+                speakTextOnly(text, gen)
+                return
+            }
+            SpeechEnginePolicy.Engine.OFFLINE_EGYPTIAN -> {
+                if (engine == VoiceEngine.DEVICE) {
+                    KaeniDiagnostics.log("speak_fallback_offline_voice")
+                    speak(text, isTest, VoiceEngine.OFFLINE_MALE, afterSpeech)
+                    return
                 }
             }
-            speakWithDeviceTts(text, gen)
-            return
         }
 
         val sentences = OfflineEgyptianVoice.splitSentences(text)
@@ -1826,6 +1877,32 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    /**
+     * Last-resort text-only speech: SpeechEnginePolicy chose this
+     * only when neither the offline Egyptian voice nor an Arabic
+     * device voice is usable. Still show the reply, keep the face
+     * in speaking state briefly, retry TTS init once, and run the
+     * normal finish path so pending actions are not stranded.
+     */
+    private fun speakTextOnly(text: String, gen: Long) {
+        KaeniDiagnostics.log("speak_text_only_no_usable_voice")
+        if ((!isTtsReady || tts == null) && !ttsReinitTried) {
+            ttsReinitTried = true
+            initTts()
+        }
+        KaeniStateHolder.update {
+            it.copy(
+                lastReplyText = text,
+                activeVoiceEngineLabel = "نص بس — مفيش صوت عربي متاح"
+            )
+        }
+        setState(RobotState.SPEAKING, "بيتكلم")
+        startDeviceTtsRmsPulse(text, gen)
+        mainHandler.postDelayed({
+            if (!isDestroyed && gen == speechGeneration) finishSpeech()
+        }, 2600L)
+    }
+
     private fun speakWithDeviceTts(text: String, gen: Long = speechGeneration) {
         KaeniStateHolder.update { it.copy(activeVoiceEngineLabel = "صوت الجهاز") }
         if ((!isTtsReady || tts == null || !ttsArabicAvailable) &&
@@ -1854,6 +1931,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
         val utteranceId = "kaeni-$gen-" + UUID.randomUUID().toString()
         currentUtteranceId = utteranceId
+        currentDeviceUtteranceText = text
+        currentDeviceUtteranceGen = gen
         val params = Bundle().apply {
             putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
         }
@@ -1870,7 +1949,11 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             TextToSpeech.ERROR
         }
         if (result == TextToSpeech.ERROR) {
-            if (currentUtteranceId == utteranceId) currentUtteranceId = null
+            if (currentUtteranceId == utteranceId) {
+                currentUtteranceId = null
+                currentDeviceUtteranceText = null
+                currentDeviceUtteranceGen = -1L
+            }
             rmsAnimJob?.cancel()
             KaeniStateHolder.update { it.copy(rmsLevel = 0f) }
             KaeniDiagnostics.log("device_tts_error")
@@ -2230,15 +2313,43 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             ) {
                 return@post // same reminder fired twice; already delivered
             }
+            if (reminderSpeechActive) {
+                // Two reminders at once: queue, never cut the first
+                // sentence with the second.
+                if (reminderQueue.none { it.second == reminderId && reminderId > 0L }) {
+                    reminderQueue.addLast(text to reminderId)
+                }
+                return@post
+            }
+            reminderSpeechActive = true
+            if (reminderId > 0L) {
+                val begun = try {
+                    ReminderStore.beginDelivery(reminderId)
+                } catch (_: Exception) {
+                    null
+                }
+                if (begun == null) {
+                    // Already delivered/gone, or the delivering mark
+                    // could not be persisted. Do not speak a stale
+                    // duplicate and do not delete anything here.
+                    reminderSpeechActive = false
+                    processNextReminder()
+                    return@post
+                }
+            }
             // Stopped by the user, or a call/recording owns audio:
             // deliver by notification instead of speaking over it or
             // resurrecting listening. Only a confirmed notification
-            // (or actual speech below) consumes the reminder.
+            // (or completed speech below) consumes the reminder.
             if (!settingsRepo.settings.value.serviceEnabledByUser ||
                 isMicBusyForCallOrRecording()
             ) {
-                deliverReminderByNotification(text, reminderId)
-                maybeStopTransientService()
+                val posted = deliverReminderByNotification(text, reminderId)
+                if (!posted && reminderId > 0L) {
+                    runCatching { ReminderStore.failDelivery(reminderId) }
+                }
+                reminderSpeechActive = false
+                if (!processNextReminder()) maybeStopTransientService()
                 return@post
             }
             cancelScheduledRunnables()
@@ -2263,12 +2374,55 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 )
             }
             try {
-                speak(spoken)
-                markReminderDelivered(reminderId)
+                speak(spoken, afterSpeech = {
+                    // Ack ONLY after speech finishes. If speech is
+                    // interrupted by a newer utterance this callback
+                    // is replaced; the watchdog below then fails the
+                    // delivery for retry instead of losing it.
+                    markReminderDelivered(reminderId)
+                    reminderSpeechActive = false
+                    reminderSpeechWatchdog?.let { mainHandler.removeCallbacks(it) }
+                    reminderSpeechWatchdog = null
+                    if (!processNextReminder()) scheduleReturnToSleep()
+                })
+                scheduleReminderSpeechWatchdog(reminderId, speechGeneration)
             } catch (_: Exception) {
-                deliverReminderByNotification(text, reminderId)
+                val posted = deliverReminderByNotification(text, reminderId)
+                if (!posted && reminderId > 0L) {
+                    runCatching { ReminderStore.failDelivery(reminderId) }
+                }
+                reminderSpeechActive = false
+                processNextReminder()
             }
         }
+    }
+
+    private fun processNextReminder(): Boolean {
+        val next = reminderQueue.removeFirstOrNull() ?: return false
+        speakReminder(next.first, next.second)
+        return true
+    }
+
+    private fun scheduleReminderSpeechWatchdog(reminderId: Long, gen: Long) {
+        reminderSpeechWatchdog?.let { mainHandler.removeCallbacks(it) }
+        val watchdog = Runnable {
+            reminderSpeechWatchdog = null
+            if (isDestroyed || !reminderSpeechActive) return@Runnable
+            if (gen == speechGeneration) {
+                // Still the current speech (long synthesis/utterance):
+                // check again rather than failing a live delivery.
+                scheduleReminderSpeechWatchdog(reminderId, gen)
+            } else {
+                // Interrupted before completion: not delivered.
+                if (reminderId > 0L) {
+                    runCatching { ReminderStore.failDelivery(reminderId) }
+                }
+                reminderSpeechActive = false
+                processNextReminder()
+            }
+        }
+        reminderSpeechWatchdog = watchdog
+        mainHandler.postDelayed(watchdog, 90_000L)
     }
 
     private fun markReminderDelivered(reminderId: Long) {
@@ -2915,7 +3069,18 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         // resume wake listening instead of sticking on ERROR.
         errorWatchdog?.let { mainHandler.removeCallbacks(it) }
         val watchdogMs = if (speakAloud) {
-            (autoSleepMs + 4_000L + message.length * 140L).coerceIn(8_000L, 30_000L)
+            val rate = settingsRepo.settings.value.speechRate
+                .coerceIn(0.5f, 2.0f)
+            val spokenEstimateMs =
+                (autoSleepMs + 6_000L + (message.length * 220L / rate).toLong())
+                    .coerceIn(10_000L, 60_000L)
+            // Never sleep through the error sentence: the speech
+            // watchdog owns hung speech and finishSpeech runs the
+            // after-speech sleep below. This watchdog is only a
+            // last resort after both estimates have expired.
+            val speechWatchdogMs =
+                (15_000L + message.length * 300L).coerceIn(20_000L, 300_000L)
+            maxOf(spokenEstimateMs, speechWatchdogMs + 5_000L)
         } else {
             autoSleepMs + 2_000L
         }
@@ -2934,7 +3099,11 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         mainHandler.postDelayed(watchdog, watchdogMs)
         // Never fail silently: the user may not be looking at the face.
         if (speakAloud) {
-            speak(message)
+            speak(message, afterSpeech = {
+                errorWatchdog?.let { mainHandler.removeCallbacks(it) }
+                errorWatchdog = null
+                if (!isDestroyed) scheduleReturnToSleep(extraDelayMs = autoSleepMs)
+            })
         } else {
             scheduleReturnToSleep(extraDelayMs = autoSleepMs)
         }
@@ -3831,14 +4000,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             }
             if (local == null) {
                 spokenParts += "الخطوة ${index + 1} «${step.text}» مش عارف أنفذها محلياً يا صاحبي"
+            } else if (local.action != null) {
+                // Capture failure instead of speaking it now and
+                // cutting it with the plan summary. The summary is
+                // the single spoken result and must tell the truth.
+                val failure = executeActionCapturingFailure(local.action)
+                spokenParts += (failure ?: local.reply).trimEnd('.', '。')
+                lastAction = local.action
             } else {
                 spokenParts += local.reply.trimEnd('.', '。')
-                if (local.action != null) {
-                    // Execute each step's action in order right away;
-                    // the spoken summary follows once at the end.
-                    executePendingAction(local.action)
-                    lastAction = local.action
-                }
             }
             ActionLog.log("PLAN_STEP", step.text)
         }
@@ -4028,7 +4198,6 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                         settings = settings,
                         history = historySnapshot,
                         userPrompt = userText,
-                        reportErrors = true,
                         batteryPercent = batteryPercent,
                         isCharging = isCharging
                     )
@@ -4147,29 +4316,42 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         if (action != null && executableAction == null) {
             KaeniDiagnostics.log("phone_action_blocked", action.type)
         }
-        // Async skills: speak the short acknowledgement, fetch, then speak the result.
-        if (executableAction != null && executableAction.type in ASYNC_ACTION_TYPES) {
-            speak(reply, afterSpeech = {
-                if (!isDestroyed) executeAsyncAction(executableAction)
-            })
-            return
-        }
         val isInstantInternal = executableAction != null &&
             executableAction.type in setOf("FLASHLIGHT", "VOLUME", "REMEMBER", "ADD_NOTE", "ADD_REMINDER", "START_FOCUS", "STOP_FOCUS")
-        if (isInstantInternal && executableAction != null) {
-            executePendingAction(executableAction)
+        // SpeechSequencePolicy is the single tested ordering rule:
+        // UI-launching and async actions wait until the reply has
+        // been spoken in full, so Kaeni is never cut mid-sentence
+        // («مش مو»); instant internal actions may run immediately
+        // because they take neither screen nor audio focus.
+        val sequence = SpeechSequencePolicy.decide(
+            hasAction = executableAction != null,
+            actionIsInstantInternal = isInstantInternal
+        )
+        var spokenReply = reply
+        if (sequence == SpeechSequencePolicy.Next.ACT_ONLY) {
+            val failure = executableAction?.let {
+                executeActionCapturingFailure(it)
+            }
+            if (failure != null) spokenReply = failure
         }
-        val shouldFollowUp = executableAction == null &&
+        val shouldFollowUp = sequence == SpeechSequencePolicy.Next.SPEAK_ONLY &&
             allowFollowUp &&
             reply.trim().endsWith("؟") &&
             (System.currentTimeMillis() - lastAutoFollowUpAtMs > AUTO_FOLLOW_UP_COOLDOWN_MS)
 
         val after: (() -> Unit)? = when {
-            executableAction != null && !isInstantInternal -> {
+            sequence == SpeechSequencePolicy.Next.SPEAK_THEN_ACT &&
+                executableAction != null -> {
                 {
-                    val spokeFailure = !isDestroyed &&
-                        executePendingAction(executableAction)
-                    if (!spokeFailure) scheduleReturnToSleep()
+                    if (executableAction.type in ASYNC_ACTION_TYPES) {
+                        // Async skills: acknowledgement was spoken;
+                        // fetch now, then speak the result.
+                        if (!isDestroyed) executeAsyncAction(executableAction)
+                    } else {
+                        val spokeFailure = !isDestroyed &&
+                            executePendingAction(executableAction)
+                        if (!spokeFailure) scheduleReturnToSleep()
+                    }
                 }
             }
             shouldFollowUp -> {
@@ -4184,7 +4366,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             }
             else -> null
         }
-        speak(reply, afterSpeech = after)
+        speak(spokenReply, afterSpeech = after)
     }
 
     /** Weather / prayer / vision / read-screen: fetch off the main thread, then speak. */
@@ -4275,8 +4457,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         return percent to charging
     }
 
-    private fun executePendingAction(action: PhoneAction): Boolean {
-        when (val res = PhoneActionExecutor.execute(this, action)) {
+    /**
+     * Execute an action and return its failure reason, or null on
+     * success. Does NOT speak the failure: callers that already
+     * have a spoken reply/summary queued must fold the reason into
+     * that single utterance instead of starting failure speech and
+     * cutting it with the next sentence.
+     */
+    private fun executeActionCapturingFailure(action: PhoneAction): String? {
+        return when (val res = PhoneActionExecutor.execute(this, action)) {
             is ActionResult.Executed -> {
                 KaeniStateHolder.update { it.copy(statusLabel = res.description) }
                 if (action.type == "START_FOCUS" || action.type == "STOP_FOCUS") {
@@ -4296,20 +4485,27 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                             )
                     }, 1800L)
                 }
+                null
             }
             is ActionResult.Failed -> {
                 KaeniStateHolder.update {
                     it.copy(lastReplyText = res.reason, errorMessage = res.reason)
                 }
-                // A failed action must be heard, not only shown: the
-                // reply already promised it in present tense.
-                if (!isDestroyed) {
-                    speak(res.reason, afterSpeech = {
-                        if (!isDestroyed) scheduleReturnToSleep()
-                    })
-                    return true
-                }
+                res.reason
             }
+        }
+    }
+
+    /** True when a failure was spoken (caller must not sleep over it). */
+    private fun executePendingAction(action: PhoneAction): Boolean {
+        val failure = executeActionCapturingFailure(action) ?: return false
+        // A failed action must be heard, not only shown: the
+        // reply already promised it in present tense.
+        if (!isDestroyed) {
+            speak(failure, afterSpeech = {
+                if (!isDestroyed) scheduleReturnToSleep()
+            })
+            return true
         }
         return false
     }

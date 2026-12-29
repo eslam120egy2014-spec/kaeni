@@ -127,9 +127,15 @@ object OfflineBrain {
         return file.isFile && file.length() in MIN_MODEL_BYTES..MAX_MODEL_BYTES
     }
 
-    /** 64-bit ARM + enough RAM; checked before a 547 MB download. */
+    /**
+     * 64-bit CPU + enough RAM; checked before a 547 MB download.
+     * x86_64 (the emulator flavour) counts: MediaPipe ships an
+     * x86_64 .so, and refusing it blocked emulator acceptance
+     * testing for no real reason. 32-bit ABIs stay refused.
+     */
     fun deviceCanRun(context: Context): Boolean {
-        if (!Build.SUPPORTED_ABIS.contains("arm64-v8a")) return false
+        val abis = Build.SUPPORTED_ABIS
+        if (!abis.contains("arm64-v8a") && !abis.contains("x86_64")) return false
         val manager = context.getSystemService(ActivityManager::class.java)
             // Unknown RAM means refuse: never start a 547 MB
             // download on a guess.
@@ -564,7 +570,11 @@ object OfflineBrain {
     }
 
     private fun buildPrompt(history: List<ChatMessage>, userPrompt: String): String {
-        val memory = MemoryStore.promptSnippet(maxChars = 220)
+        val memory = listOf(
+            MemoryStore.promptSnippet(maxChars = 160),
+            com.kaeni.assistant.data.StructuredMemory
+                .promptSnippet(userPrompt, maxChars = 160)
+        ).filter { it.isNotBlank() }.distinct().joinToString(" ")
         val system = buildString {
             append(
                 "أنت «كائني»، مساعد صوتي صغير ودود. رد دايماً بالعامية " +

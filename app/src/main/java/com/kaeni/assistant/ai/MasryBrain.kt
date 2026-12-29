@@ -186,13 +186,17 @@ object MasryBrain {
     }
 
     /**
-     * 64-bit ARM + enough total RAM; checked before a ~986 MB
+     * 64-bit CPU + enough total RAM; checked before a ~986 MB
      * download. 32-bit phones are refused outright: a 1.5B model in a
      * 32-bit process has no address space to live in, whatever the
-     * runtime's armeabi-v7a build claims.
+     * runtime's armeabi-v7a build claims. x86_64 (the emulator
+     * flavour) is a real 64-bit target — the llama runtime ships an
+     * x86_64 .so — so it must not be refused as if it were 32-bit;
+     * that false refusal blocked emulator acceptance testing.
      */
     fun deviceCanRun(context: Context): Boolean {
-        if (!Build.SUPPORTED_ABIS.contains("arm64-v8a")) return false
+        val abis = Build.SUPPORTED_ABIS
+        if (!abis.contains("arm64-v8a") && !abis.contains("x86_64")) return false
         val manager = context.getSystemService(ActivityManager::class.java)
             ?: return false
         if (manager.isLowRamDevice) return false
@@ -823,7 +827,11 @@ object MasryBrain {
     }
 
     private fun buildPrompt(history: List<ChatMessage>, userPrompt: String): String {
-        val memory = MemoryStore.promptSnippet(maxChars = 220)
+        val memory = listOf(
+            MemoryStore.promptSnippet(maxChars = 160),
+            com.kaeni.assistant.data.StructuredMemory
+                .promptSnippet(userPrompt, maxChars = 160)
+        ).filter { it.isNotBlank() }.distinct().joinToString(" ")
         val system = buildString {
             append(
                 "أنت «كائني»، مساعد صوتي صغير ودود بيتكلم عامية مصرية. " +

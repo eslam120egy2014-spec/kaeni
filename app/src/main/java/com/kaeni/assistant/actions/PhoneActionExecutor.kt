@@ -1,5 +1,6 @@
 package com.kaeni.assistant.actions
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -34,7 +35,14 @@ import java.util.Locale
  */
 data class PhoneAction(
     val type: String,
-    val json: JSONObject
+    val json: JSONObject,
+    /**
+     * Set ONLY by local code after the user explicitly confirmed a
+     * dangerous accessibility click in his own words. Brain/action
+     * JSON is untrusted and parseTags never sets this, so a model
+     * cannot forge confirmation with {"confirmed":true}.
+     */
+    val userConfirmedDangerousClick: Boolean = false
 )
 
 data class ParsedAiTags(
@@ -253,8 +261,11 @@ object PhoneActionExecutor {
                 "FORGET_STRUCTURED" -> {
                     StructuredMemory.init(context)
                     val q = action.json.optString("text").trim()
-                    val n = if (q.isBlank()) 0 else StructuredMemory.forgetMatching(q)
-                    if (n > 0) ActionResult.Executed("نسيت $n حاجة من ذاكرتي المنظمة")
+                    val n = if (q.isBlank()) 0 else {
+                        StructuredMemory.forgetMatching(q) +
+                            MemoryStore.forgetMatching(q)
+                    }
+                    if (n > 0) ActionResult.Executed("نسيت $n حاجة من ذاكرتي")
                     else ActionResult.Failed("ملقتش حاجة مطابقة أنساها يا صاحبي.")
                 }
                 "CONTROL_BACK", "CONTROL_HOME", "CONTROL_RECENTS",
@@ -271,7 +282,7 @@ object PhoneActionExecutor {
                             "CONTROL_SCROLL_UP" -> KaeniAccessibilityService.scrollBackward()
                             "CONTROL_CLICK_TEXT" -> KaeniAccessibilityService.clickByText(
                                 action.json.optString("text"),
-                                allowDangerous = action.json.optBoolean("confirmed", false)
+                                allowDangerous = action.userConfirmedDangerousClick
                             )
                             else -> KaeniAccessibilityService.typeIntoFocused(
                                 action.json.optString("text")
@@ -291,7 +302,9 @@ object PhoneActionExecutor {
                     }
                 }
                 "CLEAR_MEMORY" -> {
+                    StructuredMemory.init(context)
                     MemoryStore.clearAll()
+                    StructuredMemory.clearAll()
                     ActionResult.Executed("اتمسحت الذاكرة")
                 }
                 "CLEAR_NOTES" -> {
@@ -852,6 +865,16 @@ object PhoneActionExecutor {
             }
         }
 
+        // Production nickname resolution is the same tested table
+        // used by acceptance goldens. It handles «الديدي»,
+        // «شغلي الديدي», diacritics and English names; a dotted
+        // result is a package, otherwise it is a launcher label
+        // search term (camera/gallery/settings/clock/roborock...).
+        val nicknameQuery = AppNicknames.nicknameToPackageQuery(rawName)
+        val nicknamePackage = nicknameQuery?.takeIf { '.' in it }
+        val labelQuery = nicknameQuery?.takeIf { '.' !in it }
+            ?.let { normalize(it) } ?: query
+
         // Known popular packages & Arabic aliases (Egypt-first).
         // Longest whole-phrase alias wins, so «واتساب بيزنس» opens
         // Business, not whichever of «واتساب»/«واتساب بيزنس» the map
@@ -866,6 +889,9 @@ object PhoneActionExecutor {
                 else -> 0
             }
             if (score > 0) pkg to score else null
+        }.toMutableList()
+        if (nicknamePackage != null) {
+            aliasMatches += nicknamePackage to 1_000
         }
         if (aliasMatches.isNotEmpty()) {
             val bestScore = aliasMatches.maxOf { it.second }
@@ -874,61 +900,128 @@ object PhoneActionExecutor {
             if (bestPkgs.size > 1) {
                 return ActionResult.Failed("في أكتر من تطبيق ينفع «$rawName»، قولي اسمه بالظبط.")
             }
-            val launch = pm.getLaunchIntentForPackage(bestPkgs.first())
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launch)
+            if (launchPackage(context, bestPkgs.first())) {
                 return ActionResult.Executed("فتح $rawName")
             }
             // Launch intent null can mean package-visibility limits,
             // not absence (DiDi was installed yet reported missing):
-            // fall through to the installed-apps label search, and
+            // fall through to launcher-component/label search, and
             // never claim the app is not installed from this alone.
         }
 
         // Fuzzy search across all installed launchable apps:
         // whole-word / prefix evidence only, unique winner required.
+        // Keep the ResolveInfo component: if getLaunchIntentForPackage
+        // is the failing step, launch that exact launcher activity.
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = pm.queryIntentActivities(mainIntent, PackageManager.MATCH_DEFAULT_ONLY)
-        val scored = mutableListOf<Triple<String, String, Int>>()
+        val apps = try {
+            pm.queryIntentActivities(mainIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        data class ScoredApp(
+            val pkg: String,
+            val label: String,
+            val score: Int,
+            val component: ComponentName
+        )
+        val scored = mutableListOf<ScoredApp>()
         for (ri in apps) {
             val pkg = ri.activityInfo.packageName
             val label = ri.loadLabel(pm)?.toString().orEmpty()
             val normLabel = normalize(label)
             val labelWords = normLabel.split(" ").filter { it.isNotBlank() }
-            val queryWords = query.split(" ").filter { it.isNotBlank() }
+            val queryWords = labelQuery.split(" ").filter { it.isNotBlank() }
             val score = when {
-                normLabel == query -> 100
+                nicknamePackage != null && pkg == nicknamePackage -> 1_000
+                normLabel == labelQuery -> 100
                 labelWords.size > queryWords.size &&
                     labelWords.subList(0, queryWords.size) == queryWords -> 85
                 queryWords.isNotEmpty() && queryWords.all { it in labelWords } -> 70
-                query.length >= 4 && labelWords.any { it.startsWith(query) } -> 55
-                query.length >= 4 && query.all { it.code < 128 } &&
-                    pkg.lowercase(Locale.US).contains(query) -> 45
+                labelQuery.length >= 4 && labelWords.any { it.startsWith(labelQuery) } -> 55
+                labelQuery.length >= 4 && labelQuery.all { it.code < 128 } &&
+                    pkg.lowercase(Locale.US).contains(labelQuery) -> 45
                 else -> 0
             }
-            if (score > 0) scored += Triple(pkg, label, score)
+            if (score > 0) {
+                scored += ScoredApp(
+                    pkg, label, score,
+                    ComponentName(pkg, ri.activityInfo.name)
+                )
+            }
         }
-        val bestScore = scored.maxOfOrNull { it.third } ?: 0
+        val bestScore = scored.maxOfOrNull { it.score } ?: 0
         if (bestScore >= 55) {
-            val best = scored.filter { it.third == bestScore }
-                .distinctBy { it.first }
+            val best = scored.filter { it.score == bestScore }
+                .distinctBy { it.pkg }
             if (best.size > 1) {
                 return ActionResult.Failed(
                     "في أكتر من تطبيق ينفع «$rawName»: " +
-                        best.take(3).joinToString("، ") { it.second } +
+                        best.take(3).joinToString("، ") { it.label } +
                         ". قولي اسمه بالظبط."
                 )
             }
-            val launch = pm.getLaunchIntentForPackage(best.first().first)
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launch)
-                return ActionResult.Executed("فتح ${best.first().second}")
+            val winner = best.first()
+            if (launchPackage(context, winner.pkg) ||
+                launchComponent(context, winner.component)
+            ) {
+                return ActionResult.Executed("فتح ${winner.label}")
             }
         }
 
         return ActionResult.Failed("معرفتش أوصل لتطبيق «$rawName» يا صاحبي، يمكن اسمه مختلف على الموبايل. قولي اسمه زي ما هو مكتوب تحت الأيقونة.")
+    }
+
+    /** Launch by package, then by exact launcher component. */
+    private fun launchPackage(context: Context, pkg: String): Boolean {
+        val pm = context.packageManager
+        val launch = try {
+            pm.getLaunchIntentForPackage(pkg)
+        } catch (_: Exception) {
+            null
+        }
+        if (launch != null) {
+            launch.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            )
+            try {
+                context.startActivity(launch)
+                return true
+            } catch (_: Exception) {
+                // Fall through to the explicit launcher component.
+            }
+        }
+        val mainIntent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setPackage(pkg)
+        val entries = try {
+            pm.queryIntentActivities(mainIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return entries.any { ri ->
+            launchComponent(
+                context,
+                ComponentName(pkg, ri.activityInfo.name)
+            )
+        }
+    }
+
+    private fun launchComponent(context: Context, component: ComponentName): Boolean {
+        val intent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setComponent(component)
+            .addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            )
+        return try {
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun normalize(text: String): String = ArabicText.normalizeName(text)

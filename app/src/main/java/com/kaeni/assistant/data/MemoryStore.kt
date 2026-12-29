@@ -104,6 +104,23 @@ object MemoryStore {
         return removed
     }
 
+    /**
+     * Forget legacy facts matching [query] with the same real-word
+     * gate as structured memory, so one forget command cannot leave
+     * the same fact alive in the other store/prompt.
+     */
+    @Synchronized
+    fun forgetMatching(query: String): Int {
+        if (prefs == null || query.isBlank()) return 0
+        val current = facts()
+        val kept = current.filter {
+            com.kaeni.assistant.ai.BrainCore.scoreMemory(query, it.text) < 2
+        }
+        val removed = current.size - kept.size
+        if (removed > 0) save(kept)
+        return removed
+    }
+
     /** Explicit erase (incl. corrupt backups), confirmed on disk. */
     @Synchronized
     fun clearAll() {

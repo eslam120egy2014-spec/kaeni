@@ -1519,7 +1519,7 @@ object LocalReplies {
             if (target.isNotBlank()) {
                 return LocalReply(
                     "تمام، بدوس على $target زي ما أكدت.",
-                    PhoneAction("CONTROL_CLICK_TEXT", JSONObject().put("text", target).put("confirmed", true)),
+                    PhoneAction("CONTROL_CLICK_TEXT", JSONObject().put("text", target), userConfirmedDangerousClick = true),
                     RobotMood.NEUTRAL
                 )
             }

@@ -251,6 +251,7 @@ object AiClient {
         history: List<ChatMessage>,
         userPrompt: String,
         reportErrors: Boolean = false,
+        bypassCooldown: Boolean = false,
         batteryPercent: Int? = null,
         isCharging: Boolean = false
     ): AiResult = withContext(Dispatchers.IO) {
@@ -263,12 +264,13 @@ object AiClient {
 
         val now = System.currentTimeMillis()
         val deadlineMs = now + OVERALL_TIMEOUT_MS
-        // Test requests (reportErrors) always try, so fixing a key
-        // in Settings can be verified at once. Normal turns skip
-        // cooling-down targets — including when there is only one
-        // provider: re-hitting an exhausted/wrong key every turn
-        // was the old behaviour this cooldown exists to prevent.
-        val activeChain = if (reportErrors) {
+        // Only an explicit Settings connection test may bypass
+        // cooldown, so fixing a key can be verified at once.
+        // reportErrors merely controls error wording; normal turns
+        // skip cooling-down targets — including when there is only
+        // one provider: re-hitting an exhausted/wrong key every
+        // turn was the old behaviour this cooldown prevents.
+        val activeChain = if (bypassCooldown) {
             fullChain
         } else {
             fullChain.filter {
@@ -469,7 +471,8 @@ object AiClient {
             settings = settings,
             history = emptyList(),
             userPrompt = "قولي أهلاً بالعامية المصرية في جملة قصيرة جداً.",
-            reportErrors = true
+            reportErrors = true,
+            bypassCooldown = true
         )
     }
 
@@ -933,7 +936,13 @@ object AiClient {
         if (notesCount > 0) contextParts += "قائمة طلبات: $notesCount"
         val contextLine = contextParts.joinToString(" | ")
 
-        val memory = runCatching { MemoryStore.promptSnippet() }.getOrDefault("")
+        val memory = runCatching {
+            listOf(
+                MemoryStore.promptSnippet(maxChars = 260),
+                com.kaeni.assistant.data.StructuredMemory
+                    .promptSnippet(userPrompt, maxChars = 260)
+            ).filter { it.isNotBlank() }.distinct().joinToString("\n")
+        }.getOrDefault("")
         val assembled = buildString {
             append(base)
             append('\n').append(contextLine)

@@ -626,6 +626,19 @@ object OfflineEgyptianVoice {
 
     private data class Chunk(val tokens: LongArray, val stress: LongArray)
 
+    /**
+     * Acceptance-gate seam: the exact phoneme symbols [phonemize]
+     * would feed the model, without BOS/EOS/punctuation/space
+     * markers. Internal so golden tests can pin Egyptian
+     * pronunciation (including «ديدي») without loading ONNX.
+     */
+    internal fun phonemeSymbols(context: Context, text: String): List<String> {
+        val idToSymbol = SYMBOLS.withIndex().associate { (i, symbol) -> i.toLong() to symbol }
+        return phonemize(context, text).flatMap { chunk ->
+            chunk.tokens.toList().mapNotNull { idToSymbol[it] }
+        }.filterNot { it in setOf("<bos>", "<eos>", "<sp>", ".", ",", "?", "!", ";", ":", "…") }
+    }
+
     private fun phonemize(context: Context, text: String): List<Chunk> {
         val lex = loadLexicon(context)
         val clean = text
@@ -951,6 +964,7 @@ object OfflineEgyptianVoice {
         "marketing" to "mˈɑːɹkɪtɪŋ", "design" to "dɪzˈaɪn",
         "ai" to "eɪˈaɪ", "chat" to "tʃˈæt", "gpt" to "dʒiːpiːtˈiː",
         "gemini" to "dʒˈɛmɪnaɪ", "groq" to "ɡrˈɑːk", "kaeni" to "kˈaʔni",
+        "didi" to "dˈiːdi", "roborock" to "rˈoʊboʊrɑːk",
         "eslam" to "ʔislˈaːm", "salma" to "sˈalma", "muse" to "mjˈuːz",
         "order" to "ˈɔːɹdɚ", "tracking" to "trˈækɪŋ", "number" to "nˈʌmbɚ",
         "slides" to "slˈaɪdz", "validation" to "vælə dˈeɪʃən".replace(" ", ""),

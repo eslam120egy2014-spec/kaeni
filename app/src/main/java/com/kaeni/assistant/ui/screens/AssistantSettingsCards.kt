@@ -290,6 +290,7 @@ private fun MemoryCard(accentColor: Color) {
         OutlinedButton(
             onClick = {
                 MemoryStore.clearAll()
+                com.kaeni.assistant.data.StructuredMemory.clearAll()
                 facts = emptyList()
                 userName = ""
                 cleared = true
