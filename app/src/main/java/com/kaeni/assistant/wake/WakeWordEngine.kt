@@ -66,6 +66,8 @@ class WakeWordEngine(
         WakePhrase.KAENI to PhraseData(File(appContext.filesDir, TEMPLATE_FILE_NAME)),
         WakePhrase.CUSTOM to PhraseData(File(appContext.filesDir, CUSTOM_TEMPLATE_FILE_NAME))
     )
+    // Negative (non-wake) samples: TV chatter or similar words that should be rejected.
+    private val negativeData = PhraseData(File(appContext.filesDir, NEGATIVE_TEMPLATE_FILE_NAME))
     // Display name of the custom phrase (user-editable in Settings).
     @Volatile private var customPhraseName: String = WakePhrase.CUSTOM.defaultName
 
@@ -76,8 +78,9 @@ class WakeWordEngine(
 
     private var lastDetectionMs = 0L
 
-    /** Total enrolled samples across both phrases. */
+    /** Total enrolled positive samples across both phrases. */
     val templateCount: Int get() = phrases.values.sumOf { it.templates.size }
+    val negativeTemplateCount: Int get() = negativeData.templates.size
     fun templateCount(phrase: WakePhrase): Int = phrases.getValue(phrase).templates.size
     fun phraseName(phrase: WakePhrase): String =
         if (phrase == WakePhrase.CUSTOM) customPhraseName else phrase.defaultName
@@ -113,9 +116,10 @@ class WakeWordEngine(
             isDaemon = true
             start()
         }
+        val negNote = if (negativeTemplateCount > 0) " (مع فلتر $negativeTemplateCount عينة غلط)" else ""
         onStatus(
             "بيسمع " + enrolledPhraseNames().joinToString(" أو ") { "«$it»" } +
-                " على الجهاز، والموبايل مفتوح أو مقفول"
+                " على الجهاز$negNote، والموبايل مفتوح أو مقفول"
         )
     }
 
@@ -166,6 +170,31 @@ class WakeWordEngine(
         }
     }
 
+    /** Record one negative (false-wake) sample to help reject similar words or TV noise. */
+    fun enrollNegative(): String {
+        stop()
+        val pcm = captureSpeechSegment(timeoutMs = ENROLL_TIMEOUT_MS)
+            ?: return "مسمعتش حاجة واضحة، قول كلمة بتصحيه غلط وجرب تاني"
+        val features = Mfcc.extract(pcm)
+        if (features.size < MIN_FEATURE_FRAMES) {
+            return "الصوت قصير قوي، جرب تقول الجملة اللي بتصحيه غلط تاني"
+        }
+        val updated = (negativeData.templates + listOf(features)).takeLast(MAX_NEGATIVE_TEMPLATES)
+        negativeData.templates = updated
+        saveTemplates(negativeData)
+        return "تمام، ضفت عينة رفض (${updated.size}). مش هيصحى على الصوت الشبيه ده!"
+    }
+
+    fun clearNegativeTemplates(): String {
+        stop()
+        negativeData.templates = emptyList()
+        try {
+            if (negativeData.file.exists()) negativeData.file.delete()
+        } catch (_: Exception) {
+        }
+        return "اتمسحت عينات الرفض."
+    }
+
     fun clearTemplates(phrase: WakePhrase): String {
         val name = phraseName(phrase)
         stop()
@@ -205,10 +234,6 @@ class WakeWordEngine(
     private fun matchesPhrase(features: Array<FloatArray>, phrase: WakePhrase): Boolean {
         val data = phrases.getValue(phrase)
         if (data.templates.isEmpty()) return false
-        // Higher sensitivity slider = more forgiving distance threshold.
-        // A short custom phrase (like «يا كو») sounds like ordinary
-        // speech far more often, so its threshold is tightened on top
-        // of the slider; the slider still moves both phrases together.
         val strictness = if (phrase == WakePhrase.CUSTOM && isShortPhrase(customPhraseName)) {
             SHORT_PHRASE_STRICTNESS
         } else {
@@ -224,10 +249,22 @@ class WakeWordEngine(
             if (distance < best) best = distance
             if (distance <= threshold) hits++
         }
-        // With several enrolled samples, require agreement from at least
-        // two of them; this is the main false-trigger guard against TV
-        // or other people talking near the phone.
-        return if (data.templates.size >= 3) hits >= 2 else best <= threshold
+        val positiveMatch = if (data.templates.size >= 3) hits >= 2 else best <= threshold
+        if (!positiveMatch) return false
+
+        // False-wake guard: if the utterance is clearly closer to a recorded
+        // negative (noise / wrong word) sample than to our wake phrase, reject it.
+        if (negativeData.templates.isNotEmpty()) {
+            var bestNeg = Float.MAX_VALUE
+            for (neg in negativeData.templates) {
+                val ratio = features.size.toFloat() / neg.size.toFloat()
+                if (ratio < 0.45f || ratio > 2.2f) continue
+                val d = Dtw.distance(features, neg)
+                if (d < bestNeg) bestNeg = d
+            }
+            if (bestNeg < best * NEGATIVE_REJECT_RATIO) return false
+        }
+        return true
     }
 
     private fun isShortPhrase(name: String): Boolean =
@@ -347,6 +384,7 @@ class WakeWordEngine(
 
     private fun loadTemplates() {
         for (data in phrases.values) loadTemplates(data)
+        loadTemplates(negativeData)
     }
 
     private fun loadTemplates(data: PhraseData) {
@@ -358,7 +396,7 @@ class WakeWordEngine(
                 if (input.readInt() != TEMPLATE_MAGIC) return
                 data.threshold = input.readFloat()
                     .coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
-                val count = input.readInt().coerceIn(0, MAX_TEMPLATES)
+                val count = input.readInt().coerceIn(0, MAX_NEGATIVE_TEMPLATES)
                 val loaded = mutableListOf<Array<FloatArray>>()
                 repeat(count) {
                     val frames = input.readInt()
@@ -401,8 +439,11 @@ class WakeWordEngine(
     companion object {
         const val RECOMMENDED_TEMPLATES = 3
         private const val MAX_TEMPLATES = 5
+        private const val MAX_NEGATIVE_TEMPLATES = 8
+        private const val NEGATIVE_REJECT_RATIO = 1.05f
         private const val TEMPLATE_FILE_NAME = "kaeni_wake_templates.bin"
         private const val CUSTOM_TEMPLATE_FILE_NAME = "kaeni_wake_custom_templates.bin"
+        private const val NEGATIVE_TEMPLATE_FILE_NAME = "kaeni_wake_negative_templates.bin"
         // Short custom phrases get a tighter threshold (false-wake guard).
         private const val SHORT_PHRASE_MAX_CHARS = 6
         private const val SHORT_PHRASE_STRICTNESS = 0.88f

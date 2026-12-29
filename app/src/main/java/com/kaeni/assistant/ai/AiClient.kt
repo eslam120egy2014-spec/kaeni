@@ -2,9 +2,14 @@ package com.kaeni.assistant.ai
 
 import com.kaeni.assistant.actions.PhoneAction
 import com.kaeni.assistant.actions.PhoneActionExecutor
+import com.kaeni.assistant.data.MemoryStore
+import com.kaeni.assistant.data.QuickNotesStore
+import com.kaeni.assistant.data.ReminderStore
 import com.kaeni.assistant.model.AiProvider
 import com.kaeni.assistant.model.ChatMessage
 import com.kaeni.assistant.model.KaeniSettings
+import com.kaeni.assistant.model.RobotMood
+import com.kaeni.assistant.util.ArabicText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -15,9 +20,14 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
 
 sealed class AiResult {
-    data class Success(val reply: String, val action: PhoneAction? = null) : AiResult()
+    data class Success(
+        val reply: String,
+        val action: PhoneAction? = null,
+        val mood: RobotMood? = null
+    ) : AiResult()
     data class Error(val userMessage: String) : AiResult()
 }
 
@@ -36,12 +46,21 @@ object AiClient {
     private const val READ_TIMEOUT_MS = 28_000
 
     // Zero-cost tuning: short spoken replies, tiny sent history.
-    // A 1-2 sentence Egyptian reply + optional action tag fits in 160.
-    private const val MAX_OUTPUT_TOKENS = 160
+    // A 1-2 sentence Egyptian reply + optional mood/action tag fits in 180.
+    private const val MAX_OUTPUT_TOKENS = 180
     // Only the last exchange, truncated: history was quietly burning
     // input tokens on every single request.
     private const val MAX_HISTORY_SENT = 2
     private const val MAX_HISTORY_CHARS = 160
+    private const val RATE_LIMIT_COOLDOWN_MS = 2 * 60_000L
+
+    // Skip providers that just returned 429 so replies stay snappy instead of
+    // wasting a round-trip on an exhausted key every single turn.
+    private val providerCooldownUntilMs = ConcurrentHashMap<String, Long>()
+
+    fun clearCooldowns() {
+        providerCooldownUntilMs.clear()
+    }
 
     fun sanitizeApiKey(raw: String): String {
         return raw
@@ -56,7 +75,10 @@ object AiClient {
         val apiKey: String,
         val modelName: String,
         val baseUrl: String
-    )
+    ) {
+        val cooldownKey: String
+            get() = "$baseUrl|$modelName|${apiKey.takeLast(6)}"
+    }
 
     /**
      * Builds the failover chain: primary provider first, then Groq, then
@@ -106,13 +128,24 @@ object AiClient {
         settings: KaeniSettings,
         history: List<ChatMessage>,
         userPrompt: String,
-        reportErrors: Boolean = false
+        reportErrors: Boolean = false,
+        batteryPercent: Int? = null,
+        isCharging: Boolean = false
     ): AiResult = withContext(Dispatchers.IO) {
-        val chain = brainChain(settings)
-        if (chain.isEmpty()) {
+        val fullChain = brainChain(settings)
+        if (fullChain.isEmpty()) {
             return@withContext AiResult.Error(
                 "لسه مفيش مفتاح API. افتح الإعدادات وحط مفتاح مجاني عشان أقدر أرد عليك."
             )
+        }
+
+        val now = System.currentTimeMillis()
+        // If all providers are cooling down, still try them (don't deadlock user tests).
+        val activeChain = if (reportErrors) {
+            fullChain
+        } else {
+            fullChain.filter { (providerCooldownUntilMs[it.cooldownKey] ?: 0L) <= now }
+                .ifEmpty { fullChain }
         }
 
         // Short context = fewer tokens burned on every single request.
@@ -124,24 +157,25 @@ object AiClient {
         var sawLimit = false
         // Each provider is tried exactly once. No retry on the same
         // provider: a failed/limited key only burns more quota.
-        for (target in chain) {
+        for (target in activeChain) {
             try {
                 UsageCounter.record(counterName(target))
                 val raw = when (target.provider) {
-                    AiProvider.GEMINI -> callGemini(settings, target, recentHistory, userPrompt)
-                    AiProvider.OPENAI_COMPATIBLE -> callOpenAiCompatible(settings, target, recentHistory, userPrompt)
+                    AiProvider.GEMINI -> callGemini(settings, target, recentHistory, userPrompt, batteryPercent, isCharging)
+                    AiProvider.OPENAI_COMPATIBLE -> callOpenAiCompatible(settings, target, recentHistory, userPrompt, batteryPercent = batteryPercent, isCharging = isCharging)
                 }
-                val (textWithoutTag, parsedAction) = PhoneActionExecutor.parseFromReply(raw)
-                val cleaned = cleanForSpeech(textWithoutTag)
-                if (cleaned.isBlank() && parsedAction == null) {
-                    // Empty reply: treat like a limit hit and try the next brain.
+                providerCooldownUntilMs.remove(target.cooldownKey)
+                val parsed = PhoneActionExecutor.parseTags(raw)
+                val cleaned = cleanForSpeech(parsed.cleanText)
+                if (cleaned.isBlank() && parsed.action == null) {
                     lastError = AiResult.Error("وصلني رد فاضي من النموذج، جرب نموذج تاني أو أعد المحاولة.")
                     continue
                 }
                 val spoken = cleaned.ifBlank { "حاضر يا صاحبي، بنفذ لك." }
                 return@withContext AiResult.Success(
-                    spoken,
-                    if (settings.phoneActionsEnabled) parsedAction else null
+                    reply = spoken,
+                    action = if (settings.phoneActionsEnabled) parsed.action else null,
+                    mood = parsed.mood
                 )
             } catch (_: UnknownHostException) {
                 // No internet at all: rotating providers won't help.
@@ -149,9 +183,11 @@ object AiClient {
             } catch (_: SocketTimeoutException) {
                 lastError = AiResult.Error("النموذج أخد وقت طويل في الرد، جرب تاني.")
             } catch (e: HttpStatusException) {
-                // 429 (limit), 5xx (overload), even a bad key/model on one
-                // provider: fall through to the next free brain, once.
-                if (e.code == 429) sawLimit = true
+                // 429 (limit): cool down briefly so next turns jump straight to a healthy brain.
+                if (e.code == 429) {
+                    sawLimit = true
+                    providerCooldownUntilMs[target.cooldownKey] = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+                }
                 lastError = AiResult.Error(mapHttpError(e.code, e.body))
             } catch (e: EmptyResponseException) {
                 lastError = AiResult.Error(e.userMessage)
@@ -160,18 +196,16 @@ object AiClient {
             }
         }
         if (reportErrors) {
-            // Settings «اختبار الاتصال» must show the real error.
             return@withContext lastError
                 ?: AiResult.Error("كل المزودين مش بيردوا دلوقتي، جرب بعد شوية.")
         }
-        // Every key exhausted/failed: answer with a canned Egyptian
-        // sentence instead of a technical error the user can't act on.
         AiResult.Success(
-            if (sawLimit) {
+            reply = if (sawLimit) {
                 "أنا تعبت شوية وخلصت طاقتي النهاردة يا صاحبي، جربني بعد شوية."
             } else {
                 "دماغي مش راضية تشتغل دلوقتي يا صاحبي، جربني كمان شوية."
-            }
+            },
+            mood = RobotMood.SLEEPY
         )
     }
 
@@ -329,7 +363,9 @@ object AiClient {
         settings: KaeniSettings,
         target: BrainTarget,
         history: List<ChatMessage>,
-        userPrompt: String
+        userPrompt: String,
+        batteryPercent: Int? = null,
+        isCharging: Boolean = false
     ): String {
         val base = target.baseUrl.trimEnd('/').ifBlank { AiProvider.GEMINI.defaultBaseUrl }
         val model = target.modelName.trim()
@@ -353,7 +389,7 @@ object AiClient {
                 .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
         )
 
-        val effectiveSystem = buildEffectiveSystemPrompt(settings, userPrompt)
+        val effectiveSystem = buildEffectiveSystemPrompt(settings, userPrompt, batteryPercent, isCharging)
         val body = JSONObject().apply {
             if (effectiveSystem.isNotBlank()) {
                 put(
@@ -418,13 +454,15 @@ object AiClient {
         target: BrainTarget,
         history: List<ChatMessage>,
         userPrompt: String,
-        maxTokens: Int = MAX_OUTPUT_TOKENS
+        maxTokens: Int = MAX_OUTPUT_TOKENS,
+        batteryPercent: Int? = null,
+        isCharging: Boolean = false
     ): String {
         val base = target.baseUrl.trimEnd('/').ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl }
         val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
         val model = target.modelName.trim().ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultModel }
 
-        val effectiveSystem = buildEffectiveSystemPrompt(settings, userPrompt)
+        val effectiveSystem = buildEffectiveSystemPrompt(settings, userPrompt, batteryPercent, isCharging)
         val messages = JSONArray()
         if (effectiveSystem.isNotBlank()) {
             messages.put(
@@ -452,9 +490,16 @@ object AiClient {
             .put("temperature", 0.7)
             .put("max_tokens", maxTokens)
 
+        val headers = buildMap {
+            put("Authorization", "Bearer ${target.apiKey}")
+            if (base.contains("openrouter.ai")) {
+                put("X-Title", "Kaeni")
+            }
+        }
+
         val responseText = postJson(
             urlStr = endpoint,
-            headers = mapOf("Authorization" to "Bearer ${target.apiKey}"),
+            headers = headers,
             payload = body.toString()
         )
 
@@ -503,8 +548,9 @@ object AiClient {
                 os.flush()
             }
             readResponse(conn)
-        } finally {
+        } catch (e: Exception) {
             conn.disconnect()
+            throw e
         }
     }
 
@@ -563,62 +609,82 @@ object AiClient {
     }
 
     /**
-     * Short system prompt on purpose: the old persona + full actions
-     * manual rode along on EVERY request and burned input tokens even
-     * for «ازيك». The actions doc is now compact and only sent when
-     * the utterance actually looks like a phone command.
+     * Compact, context-aware system prompt: includes current Egyptian date/time,
+     * battery level, reminders/notes count, and a tiny [[MOOD:...]] instruction.
+     * The actions manual is only attached when the utterance looks actionable.
      */
-    private fun buildEffectiveSystemPrompt(
+    internal fun buildEffectiveSystemPrompt(
         settings: KaeniSettings,
-        userPrompt: String
+        userPrompt: String,
+        batteryPercent: Int? = null,
+        isCharging: Boolean = false
     ): String {
-        // A custom persona the user wrote himself is respected
-        // (truncated); the long default persona is not sent anymore.
         val custom = settings.systemPrompt.trim()
         val base = if (custom.isNotBlank() &&
             custom != KaeniSettings.DEFAULT_SYSTEM_PROMPT.trim()
         ) {
             custom.take(300) +
-                "\nرد بجملة أو اتنين بالكتير بالعامية المصرية الطبيعية زي ما المصريين بيتكلموا في البيت: عايز، كده، دلوقتي، إيه، ليه، إزاي، مش، أوي، حاضر يا صاحبي. ممنوع الفصحى وكلمات زي الآن وماذا ولماذا وسوف ولقد وأريد، ومن غير تنسيق."
+                "\nرد بجملة أو اتنين بالكتير بالعامية المصرية الطبيعية. ممنوع الفصحى، ومن غير تنسيق."
         } else {
-            "انت كائني، روبوت صغير على مكتب صاحبك. " +
-                "رد بجملة أو اتنين بالكتير بالعامية المصرية الطبيعية زي ما المصريين بيتكلموا في البيت: " +
-                "عايز، كده، دلوقتي، إيه، ليه، إزاي، مش، أوي، حاضر يا صاحبي. " +
-                "ممنوع الفصحى وكلمات زي الآن وماذا ولماذا وسوف ولقد وأريد. " +
-                "من غير تنسيق أو قوائم أو إيموجي، لأن ردك بيتقال بصوت."
+            "انت كائني، روبوت صغير ذكي ودمه خفيف على مكتب صاحبك. " +
+                "رد بجملة أو اتنين بالكتير بالعامية المصرية القاهرية الطبيعية (عايز، كده، دلوقتي، إيه، ليه، إزاي، مش، أوي). " +
+                "ممنوع الفصحى وكلمات زي الآن وماذا ولماذا وسوف ولقد وأريد، ومن غير تنسيق أو قوائم أو إيموجي."
         }
-        // On-device memory, hard-capped (~400 chars): enough for the
-        // reply to feel personal, never enough to burn the free keys.
-        val memory = com.kaeni.assistant.data.MemoryStore.promptSnippet()
-        val withMemory = if (memory.isBlank()) base else "$base\n$memory"
+
+        val moodHint = "في آخر ردك ضيف تاج إحساس واحد بس مناسب لردك زي [[MOOD:happy]] أو laughing أو love أو curious أو surprised أو focused أو winking أو sad أو sleepy أو proud."
+
+        val contextParts = mutableListOf<String>()
+        contextParts += "دلوقتي: ${ArabicText.promptTimeStamp()}"
+        if (batteryPercent != null) {
+            contextParts += "بطارية: $batteryPercent%" + if (isCharging) " (بيشحن)" else ""
+        }
+        val todayRemCount = runCatching { ReminderStore.dueToday().size }.getOrDefault(0)
+        if (todayRemCount > 0) contextParts += "تذكيرات النهاردة: $todayRemCount"
+        val notesCount = runCatching { QuickNotesStore.items().size }.getOrDefault(0)
+        if (notesCount > 0) contextParts += "قائمة طلبات: $notesCount"
+        val contextLine = contextParts.joinToString(" | ")
+
+        val memory = runCatching { MemoryStore.promptSnippet() }.getOrDefault("")
+        val assembled = buildString {
+            append(base)
+            append('\n').append(contextLine)
+            if (memory.isNotBlank()) append('\n').append(memory)
+            append('\n').append(moodHint)
+        }
         if (!settings.phoneActionsEnabled || !looksLikePhoneCommand(userPrompt)) {
-            return withMemory
+            return assembled
         }
-        val actionsDoc = "لو طلب تنفيذ أمر على الموبايل، ردك القصير وبعده تاج واحد: " +
-            "[[ACTION:{\"type\":\"OPEN_APP\",\"app\":\"اسم البرنامج\"}]] أو " +
-            "OPEN_MAP مع query وnavigate، أو OPEN_UBER مع destination، أو " +
-            "SET_ALARM مع hour وminute، أو SET_TIMER مع seconds، أو " +
-            "YOUTUBE_SEARCH أو WEB_SEARCH مع query، أو DIAL_NUMBER مع phone، أو " +
-            "OPEN_WHATSAPP مع phone وtext، أو WHATSAPP_TO_NAME مع name وtext، أو " +
-            "VACUUM مع command وقيمتها start أو stop أو dock. متضيفش تاج إلا لو طلب تنفيذ فعلاً."
-        return "$withMemory\n$actionsDoc"
+        val actionsDoc = "لو طلب تنفيذ أمر أو حفظ حاجة، اكتب تاج واحد: " +
+            "[[ACTION:{\"type\":\"OPEN_APP\",\"app\":\"اسم\"}]] أو " +
+            "OPEN_MAP(query,navigate) أو OPEN_UBER(destination) أو " +
+            "SET_ALARM(hour,minute) أو SET_TIMER(seconds) أو " +
+            "YOUTUBE_SEARCH/WEB_SEARCH(query) أو DIAL_NUMBER(phone) أو " +
+            "OPEN_WHATSAPP(phone,text) أو WHATSAPP_TO_NAME(name,text) أو " +
+            "VACUUM(command:start|stop|dock) أو FLASHLIGHT(on:true|false) أو " +
+            "VOLUME(action:up|down|mute|unmute) أو REMEMBER(text) أو " +
+            "ADD_NOTE(text) أو ADD_REMINDER(text,delayMinutes أو hour,minute,dayOffset) أو " +
+            "START_FOCUS(minutes,isBreak) أو STOP_FOCUS."
+        return "$assembled\n$actionsDoc"
     }
 
-    private fun looksLikePhoneCommand(userPrompt: String): Boolean {
-        val p = userPrompt
+    internal fun looksLikePhoneCommand(userPrompt: String): Boolean {
+        val p = ArabicText.normalize(userPrompt)
         return listOf(
-            "افتح", "شغل", "وديني", "وصلني", "اتصل", "كلم", "واتساب", "ابعت", "مكنسة",
-            "يوتيوب", "خريطة", "خريطه", "أوبر", "اوبر", "منبه", "تايمر",
-            "دور على", "دور علي", "ابحث", "روح بيا", "عايز أروح", "عايز اروح"
+            "افتح", "شغل", "وديني", "وصلني", "اتصل", "كلم", "واتساب", "ابعت", "مكنسه",
+            "يوتيوب", "خريطه", "اوبر", "منبه", "تايمر", "تذكير", "فكرني", "ذكرني",
+            "دور علي", "ابحث", "روح بيا", "عايز اروح", "كشاف", "فلاش", "الصوت", "اكتم",
+            "افتكر", "احفظ", "سجل", "ضيف", "اكتب", "قائمه", "تركيز", "مذاكره", "بومودورو",
+            "بحب", "بكره", "عندي معاد", "نور", "تكييف", "مروحه", "تلفزيون"
         ).any { p.contains(it) }
     }
 
     /**
-     * Strips markdown artifacts and any leftover action tags so speech sounds natural in Arabic.
+     * Strips markdown artifacts and any leftover action/mood tags so speech sounds natural in Arabic.
      */
     fun cleanForSpeech(input: String): String {
         return input
             .replace(Regex("\\[\\[ACTION:.*?\\]\\]", RegexOption.DOT_MATCHES_ALL), "")
+            .replace(Regex("\\[\\[MOOD:.*?\\]\\]", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), "")
             .replace(Regex("[*#_`~]+"), "")
             .replace(Regex("\\[(.*?)\\]\\(.*?\\)"), "$1")
             .replace(Regex("\\s+"), " ")
@@ -628,4 +694,3 @@ object AiClient {
     private class HttpStatusException(val code: Int, val body: String) : Exception("HTTP $code")
     private class EmptyResponseException(val userMessage: String) : Exception(userMessage)
 }
-

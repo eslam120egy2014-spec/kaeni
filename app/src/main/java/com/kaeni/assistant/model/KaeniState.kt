@@ -11,6 +11,31 @@ enum class RobotState {
     ERROR
 }
 
+/**
+ * Emotional expression overlay drawn on Kaeni's eyes.
+ * Driven autonomously by AI [[MOOD:...]] tags, local replies, or desk focus mode.
+ */
+enum class RobotMood(val tag: String) {
+    NEUTRAL("neutral"),
+    HAPPY("happy"),
+    LAUGHING("laughing"),
+    LOVE("love"),
+    SURPRISED("surprised"),
+    CURIOUS("curious"),
+    FOCUSED("focused"),
+    WINKING("winking"),
+    SAD("sad"),
+    SLEEPY("sleepy"),
+    PROUD("proud");
+
+    companion object {
+        fun fromTag(raw: String): RobotMood? {
+            val clean = raw.trim().lowercase()
+            return entries.firstOrNull { it.tag == clean || it.name.lowercase() == clean }
+        }
+    }
+}
+
 enum class AiProvider(val displayName: String, val defaultModel: String, val defaultBaseUrl: String) {
     GEMINI(
         displayName = "Google Gemini",
@@ -71,6 +96,11 @@ data class KaeniSettings(
     val customWakePhraseName: String = "يا كو",
     val wakeScreenOnCall: Boolean = true,
     val phoneActionsEnabled: Boolean = true,
+    // Natural conversation: when Kaeni ends a reply with a question (؟),
+    // automatically open the mic once so you don't have to call him again.
+    val followUpListeningEnabled: Boolean = true,
+    // Gentle warm amber shift late at night (00:00–05:30) on OLED.
+    val circadianNightTintEnabled: Boolean = true,
     val sleepBrightness: Float = 0.06f,
     val awakeBrightness: Float = 0.70f,
     val speechRate: Float = 1.0f,
@@ -82,9 +112,11 @@ data class KaeniSettings(
 ) {
     companion object {
         const val GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-        const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+        // Groq retired llama-3.3-70b-versatile from free/developer accounts on Aug 16, 2026.
+        const val DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
         const val OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-        const val DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
+        // Official OpenRouter free router: survives when individual :free slugs rotate out.
+        const val DEFAULT_OPENROUTER_MODEL = "openrouter/free"
 
         const val DEFAULT_SYSTEM_PROMPT =
             "أنت \"كائني\"، مساعد صوتي ذكي ولطيف على شكل روبوت صغير عايش على مكتب المستخدم. " +
@@ -96,17 +128,24 @@ data class KaeniSettings(
 
 data class KaeniUiState(
     val robotState: RobotState = RobotState.SLEEPING,
+    val robotMood: RobotMood = RobotMood.NEUTRAL,
     val statusLabel: String = "نايم",
     val lastUserText: String = "",
     val lastReplyText: String = "",
     val partialTranscript: String = "",
     val errorMessage: String = "",
     val rmsLevel: Float = 0f,
+    // Subtle desk Pomodoro / focus session ring (only visible when active)
+    val focusActive: Boolean = false,
+    val focusProgress: Float = 0f,
+    val focusRemainingLabel: String = "",
+    val focusIsBreak: Boolean = false,
     val isServiceRunning: Boolean = false,
     val isTtsReady: Boolean = false,
     val isWakeListening: Boolean = false,
     val wakeTemplateCount: Int = 0,
     val wakeCustomTemplateCount: Int = 0,
+    val wakeNegativeTemplateCount: Int = 0,
     val wakeEnrollingPhraseName: String = "",
     val wakeEngineStatus: String = "",
     val isEnrollingWakeWord: Boolean = false,
@@ -130,4 +169,3 @@ data class ChatMessage(
     val role: String, // "user" or "assistant"
     val content: String
 )
-

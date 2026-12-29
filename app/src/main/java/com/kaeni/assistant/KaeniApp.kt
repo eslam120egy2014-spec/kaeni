@@ -4,11 +4,13 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import com.kaeni.assistant.ai.FocusManager
 import com.kaeni.assistant.ai.UsageCounter
 import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.MemoryStore
 import com.kaeni.assistant.data.HabitStore
 import com.kaeni.assistant.data.NotificationInbox
+import com.kaeni.assistant.data.QuickNotesStore
 import com.kaeni.assistant.data.ReminderStore
 
 class KaeniApp : Application() {
@@ -21,6 +23,8 @@ class KaeniApp : Application() {
         NotificationInbox.init(this)
         HabitStore.init(this)
         ReminderStore.init(this)
+        QuickNotesStore.init(this)
+        FocusManager.init(this)
         // Internal reminders survive reboot/update: re-arm them.
         ReminderStore.rescheduleAll()
         createNotificationChannel()

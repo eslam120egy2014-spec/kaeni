@@ -49,11 +49,11 @@ object AssistantPrefs {
             prefs?.edit()?.putString(KEY_HA_BASE_URL, value.trim())?.apply()
         }
 
-    /** Home Assistant long-lived access token, created by the user. */
+    /** Home Assistant long-lived access token, created by the user (encrypted in Keystore). */
     var haToken: String
-        get() = prefs?.getString(KEY_HA_TOKEN, "").orEmpty().trim()
+        get() = prefs?.let { SecurePrefs.getSecret(it, KEY_HA_TOKEN) }.orEmpty().trim()
         set(value) {
-            prefs?.edit()?.putString(KEY_HA_TOKEN, value.trim())?.apply()
+            prefs?.let { SecurePrefs.putSecret(it.edit(), KEY_HA_TOKEN, value).apply() }
         }
 
     /** Optional explicit vacuum entity id, e.g. vacuum.roborock_qrevo. */

@@ -333,50 +333,20 @@ object HabitStore {
         return TIME_SENSITIVE_WORDS.any { text.contains(it) }
     }
 
-    companion object {
-        /** Screen off at least this long before an unlock = sleep. */
-        const val MIN_SLEEP_GAP_MS = 3L * 60L * 60L * 1000L
-        private const val REPLY_MAX_AGE_MS = 30L * 24L * 60L * 60L * 1000L
+    /** Screen off at least this long before an unlock = sleep. */
+    const val MIN_SLEEP_GAP_MS = 3L * 60L * 60L * 1000L
+    private const val REPLY_MAX_AGE_MS = 30L * 24L * 60L * 60L * 1000L
 
-        private val TIME_SENSITIVE_WORDS = listOf(
-            "النهارده", "اليوم", "دلوقتي", "الان", "بكره", "امبارح",
-            "الساعه كام", "الطقس", "الجو", "اخبار", "سعر", "كام جنيه",
-            "الدولار", "الدهب", "الماتش", "نتيجه"
-        )
+    private val TIME_SENSITIVE_WORDS = listOf(
+        "النهارده", "اليوم", "دلوقتي", "الان", "بكره", "امبارح",
+        "الساعه كام", "الطقس", "الجو", "اخبار", "سعر", "كام جنيه",
+        "الدولار", "الدهب", "الماتش", "نتيجه"
+    )
 
-        /** Same Arabic normalization the rest of Kaeni matches with. */
-        fun normalizeQuestion(raw: String): String {
-            val westernDigits = buildString {
-                for (c in raw) {
-                    append(
-                        when (c) {
-                            in '٠'..'٩' -> '0' + (c - '٠')
-                            in '۰'..'۹' -> '0' + (c - '۰')
-                            else -> c
-                        }
-                    )
-                }
-            }
-            var text = westernDigits
-                .replace(Regex("[\\u064B-\\u0652\\u0640]"), "")
-                .replace('أ', 'ا')
-                .replace('إ', 'ا')
-                .replace('آ', 'ا')
-                .replace('ى', 'ي')
-                .replace('ة', 'ه')
-                .replace('ئ', 'ي')
-                .replace('ؤ', 'و')
-                .replace(Regex("[؟?!.،,؛:]"), " ")
-                .replace(Regex("\\s+"), " ")
-                .lowercase(Locale.getDefault())
-                .trim()
-            for (prefix in listOf("يا كائني ", "كائني ", "اصحي ", "اصحى ")) {
-                if (text.startsWith(prefix)) {
-                    text = text.removePrefix(prefix).trim()
-                    break
-                }
-            }
-            return text.take(MAX_QUESTION_CHARS)
-        }
+    /** Same Arabic normalization the rest of Kaeni matches with. */
+    fun normalizeQuestion(raw: String): String {
+        val normalized = com.kaeni.assistant.util.ArabicText.normalize(raw)
+        return com.kaeni.assistant.util.ArabicText.stripWakePhrase(normalized)
+            .take(MAX_QUESTION_CHARS)
     }
 }

@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import com.kaeni.assistant.model.RobotMood
 import com.kaeni.assistant.model.RobotState
 import com.kaeni.assistant.ui.theme.ErrorAmber
 import com.kaeni.assistant.ui.theme.SoftBlueBloom
@@ -38,6 +39,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+import java.util.Calendar
 import kotlin.random.Random
 
 /**
@@ -50,8 +52,38 @@ fun RobotFace(
     state: RobotState,
     accentColor: Color,
     rmsLevel: Float,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    mood: RobotMood = RobotMood.NEUTRAL,
+    focusActive: Boolean = false,
+    focusProgress: Float = 0f,
+    focusIsBreak: Boolean = false,
+    circadianNightTint: Boolean = false
 ) {
+    // Gentle warm amber shift late at night (00:00-05:30) on OLED,
+    // and a soft pink tint for the love mood.
+    val nightHour = remember { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) }
+    val baseAccent = when {
+        mood == RobotMood.LOVE -> tintMix(accentColor, Color(0xFFFF9EBB), 0.55f)
+        circadianNightTint && nightHour in 0..5 ->
+            tintMix(accentColor, Color(0xFFFFC98B), 0.45f)
+        else -> accentColor
+    }
+    val moodEyeScale = when (mood) {
+        RobotMood.HAPPY, RobotMood.LAUGHING, RobotMood.LOVE -> 0.82f
+        RobotMood.SURPRISED -> 1.22f
+        RobotMood.CURIOUS -> 1.08f
+        RobotMood.FOCUSED, RobotMood.PROUD -> 0.92f
+        RobotMood.SAD -> 0.72f
+        RobotMood.SLEEPY -> 0.45f
+        else -> 1f
+    }
+    val moodSlantOffset = when (mood) {
+        RobotMood.SAD -> -10f
+        RobotMood.FOCUSED -> 5f
+        RobotMood.CURIOUS -> -4f
+        RobotMood.PROUD -> 3f
+        else -> 0f
+    }
     val infinite = rememberInfiniteTransition(label = "kaeni_minimal_loop")
 
     val phase by infinite.animateFloat(
@@ -110,10 +142,10 @@ fun RobotFace(
 
     val eyeColor by animateColorAsState(
         targetValue = when (state) {
-            RobotState.SLEEPING -> accentColor.copy(alpha = 0.44f)
-            RobotState.LISTENING -> accentColor
-            RobotState.THINKING -> accentColor.copy(alpha = 0.90f)
-            RobotState.SPEAKING -> accentColor
+            RobotState.SLEEPING -> baseAccent.copy(alpha = 0.44f)
+            RobotState.LISTENING -> baseAccent
+            RobotState.THINKING -> baseAccent.copy(alpha = 0.90f)
+            RobotState.SPEAKING -> baseAccent
             RobotState.ERROR -> ErrorAmber
         },
         animationSpec = tween(550),
@@ -123,7 +155,7 @@ fun RobotFace(
     val bloomColor by animateColorAsState(
         targetValue = when (state) {
             RobotState.ERROR -> ErrorAmber
-            else -> tintMix(accentColor, SoftBlueBloom, 0.45f)
+            else -> tintMix(baseAccent, SoftBlueBloom, 0.45f)
         },
         animationSpec = tween(550),
         label = "bloomColor"
@@ -142,7 +174,7 @@ fun RobotFace(
     )
 
     val eyeOpenScale by animateFloatAsState(
-        targetValue = when (state) {
+        targetValue = moodEyeScale * when (state) {
             RobotState.SLEEPING -> 0.24f
             RobotState.LISTENING -> 1.08f
             RobotState.THINKING -> 0.78f
@@ -157,13 +189,15 @@ fun RobotFace(
     )
 
     val smileAmount by animateFloatAsState(
-        targetValue = if (state == RobotState.SPEAKING) 1f else 0f,
+        targetValue = if (state == RobotState.SPEAKING || mood == RobotMood.HAPPY ||
+            mood == RobotMood.LAUGHING || mood == RobotMood.LOVE
+        ) 1f else 0f,
         animationSpec = tween(320, easing = FastOutSlowInEasing),
         label = "smileAmount"
     )
 
     val slantDegrees by animateFloatAsState(
-        targetValue = when (state) {
+        targetValue = moodSlantOffset + when (state) {
             RobotState.SLEEPING -> 6f
             RobotState.LISTENING -> 8f
             RobotState.THINKING -> 5f
@@ -210,6 +244,31 @@ fun RobotFace(
             else -> 0f
         }
 
+        // Pomodoro focus ring: razor-thin arc around the face,
+        // only while a focus/break session is running.
+        if (focusActive) {
+            val ringRadius = w * 0.465f
+            drawArc(
+                color = baseAccent.copy(alpha = 0.14f),
+                startAngle = -90f,
+                sweepAngle = 360f,
+                useCenter = false,
+                topLeft = Offset(cx - ringRadius, cy - ringRadius),
+                size = Size(ringRadius * 2f, ringRadius * 2f),
+                style = Stroke(width = w * 0.006f, cap = StrokeCap.Round)
+            )
+            drawArc(
+                color = (if (focusIsBreak) Color(0xFF9BE8C3) else baseAccent)
+                    .copy(alpha = 0.85f),
+                startAngle = -90f,
+                sweepAngle = 360f * focusProgress.coerceIn(0f, 1f),
+                useCenter = false,
+                topLeft = Offset(cx - ringRadius, cy - ringRadius),
+                size = Size(ringRadius * 2f, ringRadius * 2f),
+                style = Stroke(width = w * 0.006f, cap = StrokeCap.Round)
+            )
+        }
+
         // 1. Ultra-soft velvety OLED halo (no hard visor box!)
         drawCircle(
             brush = Brush.radialGradient(
@@ -253,6 +312,11 @@ fun RobotFace(
             )
         } else {
             val activeH = (baseEyeHeight * eyeOpenScale * blink * rmsBoost).coerceAtLeast(eyeWidth * 0.10f)
+            val rightActiveH = if (mood == RobotMood.WINKING) {
+                (activeH * 0.12f).coerceAtLeast(eyeWidth * 0.08f)
+            } else {
+                activeH
+            }
             drawMinimalOvalEye(
                 center = leftCenter,
                 width = eyeWidth,
@@ -266,7 +330,7 @@ fun RobotFace(
             drawMinimalOvalEye(
                 center = rightCenter,
                 width = eyeWidth,
-                height = activeH,
+                height = rightActiveH,
                 tiltDeg = -slantDegrees,
                 color = eyeColor,
                 bloomColor = bloomColor,

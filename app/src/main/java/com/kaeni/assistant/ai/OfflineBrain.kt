@@ -258,9 +258,8 @@ object OfflineBrain {
                                 .build()
                         )
                         try {
-                            val raw = session.generateResponse(
-                                buildPrompt(history, userPrompt)
-                            )
+                            session.addQueryChunk(buildPrompt(history, userPrompt))
+                            val raw = session.generateResponse()
                             cleanReply(raw)
                         } finally {
                             try {
@@ -362,19 +361,7 @@ object OfflineBrain {
         "ايه الفرق", "الفرق بين", "معني كلمه", "يعني ايه"
     )
 
-    private fun normalize(raw: String): String = raw
-        .replace(Regex("[\\u064B-\\u0652\\u0640]"), "")
-        .replace('أ', 'ا')
-        .replace('إ', 'ا')
-        .replace('آ', 'ا')
-        .replace('ى', 'ي')
-        .replace('ة', 'ه')
-        .replace('ئ', 'ي')
-        .replace('ؤ', 'و')
-        .replace(Regex("[؟?!.،,؛:]"), " ")
-        .replace(Regex("\\s+"), " ")
-        .lowercase(Locale.getDefault())
-        .trim()
+    private fun normalize(raw: String): String = com.kaeni.assistant.util.ArabicText.normalize(raw)
 
     private fun sha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")

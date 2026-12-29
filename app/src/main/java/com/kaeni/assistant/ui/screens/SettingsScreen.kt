@@ -286,7 +286,7 @@ fun SettingsScreen(
                     val defaultPresets = if (settings.provider == AiProvider.GEMINI) {
                         listOf("gemini-3.5-flash-lite", "gemini-helium", "gemini-flash-latest")
                     } else {
-                        listOf("gpt-4o-mini", "gpt-4.1-mini", "llama-3.3-70b-versatile")
+                        listOf("gpt-4o-mini", "gpt-4.1-mini", "openai/gpt-oss-120b", "openrouter/free")
                     }
                     val presets = if (settings.provider == AiProvider.GEMINI && fetchedModels.isNotEmpty()) {
                         fetchedModels
@@ -1437,4 +1437,3 @@ private fun kaeniTextFieldColors(accentColor: Color) = OutlinedTextFieldDefaults
     focusedContainerColor = SurfaceElevated,
     unfocusedContainerColor = SurfaceElevated
 )
-

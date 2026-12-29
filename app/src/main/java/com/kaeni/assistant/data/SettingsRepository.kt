@@ -48,20 +48,32 @@ class SettingsRepository private constructor(context: Context) {
         val voiceEngine = VoiceEngine.entries.firstOrNull {
             it.name == prefs.getString(KEY_VOICE_ENGINE, VoiceEngine.DEVICE.name)
         } ?: VoiceEngine.DEVICE
+        val storedGroqModel = prefs.getString(KEY_GROQ_MODEL, KaeniSettings.DEFAULT_GROQ_MODEL)
+            .orEmpty().ifBlank { KaeniSettings.DEFAULT_GROQ_MODEL }
+        val groqModel = if (storedGroqModel == "llama-3.3-70b-versatile" ||
+            storedGroqModel == "llama-3.1-8b-instant"
+        ) {
+            KaeniSettings.DEFAULT_GROQ_MODEL
+        } else {
+            storedGroqModel
+        }
+        val storedOpenRouterModel = prefs.getString(KEY_OPENROUTER_MODEL, KaeniSettings.DEFAULT_OPENROUTER_MODEL)
+            .orEmpty().ifBlank { KaeniSettings.DEFAULT_OPENROUTER_MODEL }
+        val openRouterModel = if (storedOpenRouterModel == "meta-llama/llama-3.3-70b-instruct:free") {
+            KaeniSettings.DEFAULT_OPENROUTER_MODEL
+        } else {
+            storedOpenRouterModel
+        }
         return KaeniSettings(
             provider = provider,
-            apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
+            apiKey = SecurePrefs.getSecret(prefs, KEY_API_KEY),
             modelName = modelName,
             baseUrl = prefs.getString(KEY_BASE_URL, provider.defaultBaseUrl).orEmpty()
                 .ifBlank { provider.defaultBaseUrl },
-            groqApiKey = prefs.getString(KEY_GROQ_API_KEY, "").orEmpty(),
-            groqModel = prefs.getString(KEY_GROQ_MODEL, KaeniSettings.DEFAULT_GROQ_MODEL)
-                .orEmpty()
-                .ifBlank { KaeniSettings.DEFAULT_GROQ_MODEL },
-            openRouterApiKey = prefs.getString(KEY_OPENROUTER_API_KEY, "").orEmpty(),
-            openRouterModel = prefs.getString(KEY_OPENROUTER_MODEL, KaeniSettings.DEFAULT_OPENROUTER_MODEL)
-                .orEmpty()
-                .ifBlank { KaeniSettings.DEFAULT_OPENROUTER_MODEL },
+            groqApiKey = SecurePrefs.getSecret(prefs, KEY_GROQ_API_KEY),
+            groqModel = groqModel,
+            openRouterApiKey = SecurePrefs.getSecret(prefs, KEY_OPENROUTER_API_KEY),
+            openRouterModel = openRouterModel,
             systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, KaeniSettings.DEFAULT_SYSTEM_PROMPT)
                 .orEmpty()
                 .ifBlank { KaeniSettings.DEFAULT_SYSTEM_PROMPT },
@@ -76,6 +88,8 @@ class SettingsRepository private constructor(context: Context) {
                 .ifBlank { "يا كو" },
             wakeScreenOnCall = prefs.getBoolean(KEY_WAKE_SCREEN_ON_CALL, true),
             phoneActionsEnabled = prefs.getBoolean(KEY_PHONE_ACTIONS_ENABLED, true),
+            followUpListeningEnabled = prefs.getBoolean(KEY_FOLLOW_UP_LISTENING, true),
+            circadianNightTintEnabled = prefs.getBoolean(KEY_CIRCADIAN_NIGHT_TINT, true),
             sleepBrightness = prefs.getFloat(KEY_SLEEP_BRIGHTNESS, 0.06f).coerceIn(0.01f, 0.5f),
             awakeBrightness = prefs.getFloat(KEY_AWAKE_BRIGHTNESS, 0.70f).coerceIn(0.2f, 1.0f),
             speechRate = prefs.getFloat(KEY_SPEECH_RATE, 1.0f).coerceIn(0.6f, 1.6f),
@@ -90,14 +104,11 @@ class SettingsRepository private constructor(context: Context) {
     fun update(transform: (KaeniSettings) -> KaeniSettings) {
         val next = transform(_settings.value)
         _settings.value = next
-        prefs.edit()
+        val editor = prefs.edit()
             .putString(KEY_PROVIDER, next.provider.name)
-            .putString(KEY_API_KEY, next.apiKey.trim())
             .putString(KEY_MODEL_NAME, next.modelName.trim())
             .putString(KEY_BASE_URL, next.baseUrl.trim())
-            .putString(KEY_GROQ_API_KEY, next.groqApiKey.trim())
             .putString(KEY_GROQ_MODEL, next.groqModel.trim())
-            .putString(KEY_OPENROUTER_API_KEY, next.openRouterApiKey.trim())
             .putString(KEY_OPENROUTER_MODEL, next.openRouterModel.trim())
             .putString(KEY_SYSTEM_PROMPT, next.systemPrompt.trim())
             .putString(KEY_VOICE_ENGINE, next.voiceEngine.name)
@@ -109,6 +120,8 @@ class SettingsRepository private constructor(context: Context) {
             .putString(KEY_CUSTOM_WAKE_PHRASE, next.customWakePhraseName.trim().ifBlank { "يا كو" })
             .putBoolean(KEY_WAKE_SCREEN_ON_CALL, next.wakeScreenOnCall)
             .putBoolean(KEY_PHONE_ACTIONS_ENABLED, next.phoneActionsEnabled)
+            .putBoolean(KEY_FOLLOW_UP_LISTENING, next.followUpListeningEnabled)
+            .putBoolean(KEY_CIRCADIAN_NIGHT_TINT, next.circadianNightTintEnabled)
             .putFloat(KEY_SLEEP_BRIGHTNESS, next.sleepBrightness)
             .putFloat(KEY_AWAKE_BRIGHTNESS, next.awakeBrightness)
             .putFloat(KEY_SPEECH_RATE, next.speechRate)
@@ -117,7 +130,10 @@ class SettingsRepository private constructor(context: Context) {
             .putBoolean(KEY_SHOW_CAPTIONS, next.showCaptions)
             .putBoolean(KEY_BURN_IN_SHIFT, next.burnInShiftEnabled)
             .putString(KEY_ACCENT_HEX, next.accentHex)
-            .apply()
+        SecurePrefs.putSecret(editor, KEY_API_KEY, next.apiKey)
+        SecurePrefs.putSecret(editor, KEY_GROQ_API_KEY, next.groqApiKey)
+        SecurePrefs.putSecret(editor, KEY_OPENROUTER_API_KEY, next.openRouterApiKey)
+        editor.apply()
     }
 
     companion object {
@@ -149,6 +165,8 @@ class SettingsRepository private constructor(context: Context) {
         private const val KEY_CUSTOM_WAKE_PHRASE = "custom_wake_phrase_name"
         private const val KEY_WAKE_SCREEN_ON_CALL = "wake_screen_on_call"
         private const val KEY_PHONE_ACTIONS_ENABLED = "phone_actions_enabled"
+        private const val KEY_FOLLOW_UP_LISTENING = "follow_up_listening_enabled"
+        private const val KEY_CIRCADIAN_NIGHT_TINT = "circadian_night_tint_enabled"
         private const val KEY_SLEEP_BRIGHTNESS = "sleep_brightness"
         private const val KEY_AWAKE_BRIGHTNESS = "awake_brightness"
         private const val KEY_SPEECH_RATE = "speech_rate"
@@ -168,4 +186,3 @@ class SettingsRepository private constructor(context: Context) {
         }
     }
 }
-

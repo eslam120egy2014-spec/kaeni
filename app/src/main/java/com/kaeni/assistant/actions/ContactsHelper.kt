@@ -74,17 +74,5 @@ object ContactsHelper {
         return if (bestScore >= 50) best else null
     }
 
-    private fun normalize(text: String): String {
-        return text
-            .replace(Regex("[\\u064B-\\u0652\\u0640]"), "")
-            .replace('أ', 'ا')
-            .replace('إ', 'ا')
-            .replace('آ', 'ا')
-            .replace('ى', 'ي')
-            .replace('ة', 'ه')
-            .replace('ئ', 'ي')
-            .replace('ؤ', 'و')
-            .lowercase(Locale.getDefault())
-            .trim()
-    }
+    private fun normalize(text: String): String = com.kaeni.assistant.util.ArabicText.normalizeName(text)
 }

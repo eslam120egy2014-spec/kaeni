@@ -180,18 +180,37 @@ object OfflineEgyptianVoice {
         return created
     }
 
+    /** Synthesized WAV audio paired with a lightweight ~25 Hz RMS envelope (0..1) for real lip-sync. */
+    data class SynthesizedAudio(
+        val wavBytes: ByteArray,
+        val rmsEnvelope: FloatArray,
+        val envelopeFrameMs: Int = ENVELOPE_FRAME_MS
+    )
+
+    const val ENVELOPE_FRAME_MS = 40 // 25 Hz smooth UI envelope
+
+    /** Split reply text into short sentences for streaming sentence-by-sentence playback. */
+    fun splitSentences(text: String): List<String> {
+        val clean = text
+            .replace(Regex("[*_#`~>|\\\\]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isEmpty()) return emptyList()
+        return clean.split(Regex("(?<=[.!؟?…])\\s+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    }
+
     /**
-     * Synthesizes [text] and returns 16-bit WAV bytes at 24 kHz, or null
-     * when the model is missing or anything fails (caller falls back to
-     * the device voice). [female] selects arzcs_female, else arzcs_male.
-     * Blocking: call from a background dispatcher.
+     * Synthesizes a single sentence/chunk and returns both WAV bytes and its
+     * real RMS amplitude envelope for silk-wave lip-sync.
      */
-    fun synthesizeWav(
+    fun synthesizeAudio(
         context: Context,
         text: String,
         female: Boolean,
         speechRate: Float
-    ): ByteArray? {
+    ): SynthesizedAudio? {
         if (!isDownloaded(context)) return null
         val chunks = phonemize(context, text)
         if (chunks.isEmpty()) return null
@@ -235,13 +254,52 @@ object OfflineEgyptianVoice {
                         }
                     }
                 }
-                if (waves.isEmpty()) null else encodeWav(concatNormalized(waves))
+                if (waves.isEmpty()) return null
+                val normalized = concatNormalized(waves)
+                SynthesizedAudio(
+                    wavBytes = encodeWav(normalized),
+                    rmsEnvelope = computeRmsEnvelope(normalized)
+                )
             }
         } catch (_: Exception) {
-            // A corrupt session must not wedge every later reply.
             synchronized(lock) { closeSessionLocked() }
             null
         }
+    }
+
+    /**
+     * Synthesizes [text] and returns 16-bit WAV bytes at 24 kHz, or null
+     * when the model is missing or anything fails (caller falls back to
+     * the device voice). [female] selects arzcs_female, else arzcs_male.
+     * Blocking: call from a background dispatcher.
+     */
+    fun synthesizeWav(
+        context: Context,
+        text: String,
+        female: Boolean,
+        speechRate: Float
+    ): ByteArray? = synthesizeAudio(context, text, female, speechRate)?.wavBytes
+
+    /** Compute normalized 0..1 RMS envelope at 25 Hz (40 ms frames). */
+    internal fun computeRmsEnvelope(samples: FloatArray): FloatArray {
+        val frameSamples = SAMPLE_RATE * ENVELOPE_FRAME_MS / 1000
+        if (samples.isEmpty() || frameSamples <= 0) return FloatArray(0)
+        val count = (samples.size + frameSamples - 1) / frameSamples
+        val raw = FloatArray(count)
+        var maxRms = 0.001f
+        for (i in 0 until count) {
+            val start = i * frameSamples
+            val end = min(samples.size, start + frameSamples)
+            var sumSq = 0.0
+            for (j in start until end) {
+                val s = samples[j]
+                sumSq += (s * s).toDouble()
+            }
+            val rms = kotlin.math.sqrt(sumSq / (end - start)).toFloat()
+            raw[i] = rms
+            if (rms > maxRms) maxRms = rms
+        }
+        return FloatArray(count) { (raw[it] / maxRms).coerceIn(0f, 1f) }
     }
 
     private fun concatNormalized(waves: List<FloatArray>): FloatArray {
@@ -318,7 +376,7 @@ object OfflineEgyptianVoice {
                     val long = i + 1 < ipa.length && ipa[i + 1] == 'ː'
                     val symbol = ch.toString()
                     if (symbol in VOWELS || symbol == "ɑ") {
-                        out.add(Phone(if (long) "$symbolː" else symbol, pendingStress))
+                        out.add(Phone(if (long) "${symbol}ː" else symbol, pendingStress))
                         pendingStress = 0
                     } else if (symbol in SYMBOL_TO_ID) {
                         out.add(Phone(symbol))

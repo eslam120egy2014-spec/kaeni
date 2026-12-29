@@ -86,6 +86,8 @@ import kotlinx.coroutines.withContext
  */
 @Composable
 fun AssistantSettingsCards(accentColor: Color, uiState: KaeniUiState) {
+    SmartCompanionCard(accentColor, uiState)
+    QuickNotesCard(accentColor)
     MorningGreetingCard(accentColor)
     HabitsCard(accentColor)
     OfflineBrainCard(accentColor, uiState)
@@ -611,16 +613,136 @@ private fun HabitsCard(accentColor: Color) {
 }
 
 @Composable
+private fun SmartCompanionCard(accentColor: Color, uiState: KaeniUiState) {
+    val context = LocalContext.current
+    val repo = remember { com.kaeni.assistant.data.SettingsRepository.getInstance(context) }
+    var followUp by remember { mutableStateOf(repo.settings.value.followUpListeningEnabled) }
+    var circadian by remember { mutableStateOf(repo.settings.value.circadianNightTintEnabled) }
+    val focusDone = remember { com.kaeni.assistant.ai.FocusManager.completedToday() }
+
+    AssistantCard(title = "الذكاء والتفاعل والتعبيرات") {
+        Text(
+            text = "كائني دلوقتي بيتفاعل بـ١١ تعبير وش (فرحان، بيضحك، مستغرب، مركز، فضولي، حب، غمزة، نعسان، فخور…)، " +
+                "بيسمع ردك تلقائي لو سألك سؤال آخره (؟)، وبيشغل جلسات تركيز بومودورو («ركز معايا ٢٥ دقيقة»). " +
+                "جلسات التركيز اللي خلصتها النهاردة: $focusDone.",
+            color = TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp
+        )
+        AssistantSwitchRow(
+            label = "يكمل الكلام لو سألك سؤال",
+            checked = followUp,
+            accentColor = accentColor
+        ) {
+            followUp = it
+            repo.update { s -> s.copy(followUpListeningEnabled = it) }
+        }
+        AssistantSwitchRow(
+            label = "لون دافي بالليل (١٢ لـ ٥:٣٠ الفجر)",
+            checked = circadian,
+            accentColor = accentColor
+        ) {
+            circadian = it
+            repo.update { s -> s.copy(circadianNightTintEnabled = it) }
+        }
+        Text(
+            text = "فلتر الصحيان الغلط (عينات رفض): ${uiState.wakeNegativeTemplateCount} مسجلة. " +
+                "لو بيصحى غلط على كلمة شبه اسمه أو صوت تلفزيون، دوس وسجل الكلمة دي عشان يتجاهلها.",
+            color = TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    KaeniService.sendAction(context, KaeniService.ACTION_ENROLL_NEGATIVE_WAKE)
+                },
+                enabled = !uiState.isEnrollingWakeWord,
+                modifier = Modifier.weight(1f),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp, accentColor.copy(alpha = 0.5f)
+                )
+            ) {
+                Text(text = "سجل عينة رفض", color = accentColor, fontSize = 12.sp)
+            }
+            if (uiState.wakeNegativeTemplateCount > 0) {
+                OutlinedButton(
+                    onClick = {
+                        KaeniService.sendAction(context, KaeniService.ACTION_CLEAR_NEGATIVE_WAKE)
+                    },
+                    modifier = Modifier.weight(1f),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp, ErrorAmber.copy(alpha = 0.5f)
+                    )
+                ) {
+                    Text(text = "امسح الرفض", color = ErrorAmber, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickNotesCard(accentColor: Color) {
+    var items by remember { mutableStateOf(com.kaeni.assistant.data.QuickNotesStore.items()) }
+    LaunchedEffect(Unit) { items = com.kaeni.assistant.data.QuickNotesStore.items() }
+
+    AssistantCard(title = "قائمة الطلبات والمهام السريعة") {
+        Text(
+            text = "قوله «ضيف لبن وعيش للقائمة» أو «اكتب عندك أشتري شاحن»، " +
+                "واسأله «قائمة الطلبات فيها إيه» أو «شيل اللبن من القائمة». كله محفوظ على الموبايل بس.",
+            color = TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 17.sp
+        )
+        if (items.isEmpty()) {
+            Text(text = "القائمة فاضية دلوقتي.", color = TextSecondary, fontSize = 13.sp)
+        } else {
+            items.forEachIndexed { index, item ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "• ${item.text}",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = {
+                        com.kaeni.assistant.data.QuickNotesStore.removeAt(index)
+                        items = com.kaeni.assistant.data.QuickNotesStore.items()
+                    }) {
+                        Text(text = "شيل", color = ErrorAmber, fontSize = 12.sp)
+                    }
+                }
+            }
+            OutlinedButton(
+                onClick = {
+                    com.kaeni.assistant.data.QuickNotesStore.clearAll()
+                    items = emptyList()
+                },
+                modifier = Modifier.fillMaxWidth(),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp, accentColor.copy(alpha = 0.5f)
+                )
+            ) {
+                Text(text = "امسح القائمة كلها", color = accentColor, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+@Composable
 private fun OfflineBrainCard(accentColor: Color, uiState: KaeniUiState) {
     val context = LocalContext.current
     var enabled by remember { mutableStateOf(AssistantPrefs.offlineBrainEnabled) }
 
     fun sendServiceAction(action: String) {
-        runCatching {
-            context.startService(
-                Intent(context, KaeniService::class.java).setAction(action)
-            )
-        }
+        KaeniService.sendAction(context, action)
     }
 
     AssistantCard(title = "المخ الأوفلاين الصغير") {

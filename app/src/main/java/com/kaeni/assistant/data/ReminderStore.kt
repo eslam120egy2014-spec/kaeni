@@ -87,14 +87,17 @@ object ReminderStore {
     @Synchronized
     fun add(rawText: String, triggerAtMs: Long): Reminder? {
         val text = rawText.trim().replace(Regex("\\s+"), " ").take(MAX_TEXT_CHARS)
-        if (text.isBlank() || triggerAtMs <= System.currentTimeMillis()) return null
+        val now = System.currentTimeMillis()
+        if (text.isBlank() || triggerAtMs <= now) return null
         val current = reminders().toMutableList()
         if (current.size >= MAX_REMINDERS) return null
+        val maxExistingId = current.maxOfOrNull { it.id } ?: 0L
+        val uniqueId = maxOf(now, maxExistingId + 1L)
         val reminder = Reminder(
-            id = System.currentTimeMillis(),
+            id = uniqueId,
             text = text,
             triggerAtMs = triggerAtMs,
-            createdAtMs = System.currentTimeMillis()
+            createdAtMs = now
         )
         current.add(reminder)
         save(current)

@@ -39,6 +39,7 @@ import com.kaeni.assistant.actions.PhoneAction
 import com.kaeni.assistant.actions.PhoneActionExecutor
 import com.kaeni.assistant.ai.AiClient
 import com.kaeni.assistant.ai.AiResult
+import com.kaeni.assistant.ai.FocusManager
 import com.kaeni.assistant.ai.LocalReplies
 import com.kaeni.assistant.ai.OfflineBrain
 import com.kaeni.assistant.voice.OfflineEgyptianVoice
@@ -46,19 +47,24 @@ import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.HabitStore
 import com.kaeni.assistant.data.KaeniStateHolder
 import com.kaeni.assistant.data.MemoryStore
+import com.kaeni.assistant.data.QuickNotesStore
 import com.kaeni.assistant.data.ReminderStore
 import com.kaeni.assistant.data.SettingsRepository
 import com.kaeni.assistant.model.ChatMessage
 import com.kaeni.assistant.model.KaeniSettings
+import com.kaeni.assistant.model.RobotMood
 import com.kaeni.assistant.model.RobotState
 import com.kaeni.assistant.model.VoiceEngine
+import com.kaeni.assistant.util.ArabicText
 import com.kaeni.assistant.wake.WakePhrase
 import com.kaeni.assistant.wake.WakeWordEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -72,17 +78,10 @@ import java.util.UUID
 /**
  * Foreground Service keeping Kaeni alive even while the phone is locked:
  * - On-device wake-word engine (wake/WakeWordEngine) listening for
- *   «يا كائني» plus one user-chosen phrase (any word he names and
- *   enrolls; «يا كو» is only the default example), with the phone open
- *   in any app or locked with the screen off — no network, no key
- * - Android SpeechRecognizer (ar-EG) for command listening after waking,
- *   and as a screen-on fallback wake path before enrollment
- * - Zero-cost by default: local replies first, free-tier brains rotating
- *   on limit. Voice is the offline Egyptian model (tiny-voca, downloaded
- *   once from Settings) or the device voice only — no cloud TTS at all.
- * - Partial WakeLock while wake word is enabled + gentle screen wake over lock screen on call
- * - Desk mode is only an optional extra now (face stays on, dim); the
- *   phone can lock normally and the wake engine still hears the call.
+ *   «يا كائني» plus one user-chosen phrase (plus optional negative samples)
+ * - Android SpeechRecognizer (ar-EG) for command listening after waking
+ * - Sentence-by-sentence streaming offline Egyptian voice with real RMS lip-sync
+ * - Live Desk Focus / Pomodoro ticker & emotional mood state
  */
 class KaeniService : Service(), TextToSpeech.OnInitListener {
 
@@ -92,14 +91,16 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private lateinit var settingsRepo: SettingsRepository
     private lateinit var powerManager: PowerManager
     private lateinit var audioManager: AudioManager
-    // True while another app is recording or a call is active: Kaeni
-    // pauses wake listening instead of fighting for the microphone,
-    // and resumes by itself when the mic is free again.
     @Volatile private var micBusyByOther = false
     private var micRecheckRunnable: Runnable? = null
     private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
         override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
-            val otherRecording = configs.any { it.clientUid != android.os.Process.myUid() }
+            val otherRecording = configs.any { cfg ->
+                runCatching {
+                    AudioRecordingConfiguration::class.java.getMethod("getClientUid")
+                        .invoke(cfg) as? Int
+                }.getOrNull()?.let { it != android.os.Process.myUid() } ?: false
+            }
             if (otherRecording != micBusyByOther) {
                 micBusyByOther = otherRecording
                 mainHandler.post {
@@ -122,6 +123,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private var wakeEngine: WakeWordEngine? = null
     private var tts: TextToSpeech? = null
     private var mediaPlayer: MediaPlayer? = null
+    private var rmsAnimJob: Job? = null
+    private var focusTickerJob: Job? = null
     private var isTtsReady = false
     private var isDestroyed = false
 
@@ -141,14 +144,11 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
 
     private val conversationHistory = ArrayDeque<ChatMessage>()
     private var lastInteractionTimeMs = 0L
-    // Duplicate-utterance guard: recognizer echoes / false wakes must
-    // not send the same sentence to the brain twice.
-    private var lastUtteranceText = ""
+    // Duplicate-utterance guard (normalized)
+    private var lastUtteranceNorm = ""
     private var lastUtteranceAtMs = 0L
 
-    // Desk-mode relaunch bookkeeping: when we last brought the face back
-    // over the lock, and until when to stay out of the way if the user
-    // presses Power again right away (that means "really lock it").
+    // Desk-mode relaunch bookkeeping
     private var lastDeskRelaunchMs = 0L
     private var deskRelaunchSuppressedUntilMs = 0L
     private var deskRelaunchRunnable: Runnable? = null
@@ -158,6 +158,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     private var awaitingMorningAnswerUntilMs = 0L
     private var pendingAfterSpeech: (() -> Unit)? = null
     private var offlineBrainDownloadJob: Job? = null
+    private var lastAutoFollowUpAtMs = 0L
 
     /**
      * Why the face never appeared over the lock before: showWhenLocked /
@@ -327,6 +328,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         MemoryStore.init(this)
         HabitStore.init(this)
         ReminderStore.init(this)
+        QuickNotesStore.init(this)
+        FocusManager.init(this)
         ReminderStore.rescheduleAll()
         setupWakeLocks()
         initTts()
@@ -343,6 +346,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         syncWakeWordCpuLock()
         publishWakeCounts()
         maybeScheduleWakeWord()
+        syncFocusTicker()
         try {
             registerReceiver(screenStateReceiver, IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
@@ -359,8 +363,6 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             ACTION_WAKE -> wakeAndListen()
             ACTION_SLEEP -> goToSleep(clearError = true)
             ACTION_STOP -> {
-                // Deliberate stop from the notification: remember it so
-                // the revive-on-resume / task-removed logic stays out.
                 settingsRepo.update { it.copy(serviceEnabledByUser = false) }
                 stopSelf()
                 return START_NOT_STICKY
@@ -378,6 +380,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             }
             ACTION_ENROLL_WAKE_WORD -> enrollWakeWordSample(phraseFromIntent(intent))
             ACTION_CLEAR_WAKE_TEMPLATES -> clearWakeTemplates(phraseFromIntent(intent))
+            ACTION_ENROLL_NEGATIVE_WAKE -> enrollNegativeWakeSample()
+            ACTION_CLEAR_NEGATIVE_WAKE -> clearNegativeWakeSamples()
             ACTION_REMINDER -> speakReminder(
                 intent.getStringExtra(EXTRA_REMINDER_TEXT).orEmpty()
             )
@@ -445,6 +449,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         pendingAfterSpeech = null
         activeAiJob?.cancel()
         activeTtsJob?.cancel()
+        rmsAnimJob?.cancel()
+        focusTickerJob?.cancel()
         offlineBrainDownloadJob?.cancel()
         wakeEngine?.stop()
         OfflineEgyptianVoice.close()
@@ -461,6 +467,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 isServiceRunning = false,
                 isWakeListening = false,
                 robotState = RobotState.SLEEPING,
+                robotMood = RobotMood.NEUTRAL,
                 statusLabel = "نايم",
                 rmsLevel = 0f
             )
@@ -848,6 +855,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         pendingAfterSpeech = afterSpeech
 
         activeTtsJob?.cancel()
+        rmsAnimJob?.cancel()
         stopMediaPlayer()
         tts?.stop()
 
@@ -868,34 +876,133 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             speakWithDeviceTts(text)
             return
         }
+
+        val sentences = OfflineEgyptianVoice.splitSentences(text)
+            .ifEmpty { listOf(text) }
+        val isFemale = engine == VoiceEngine.OFFLINE_FEMALE
+
         setState(RobotState.THINKING, "بيجهز صوته…")
         activeTtsJob = serviceScope.launch {
-            val wav = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                OfflineEgyptianVoice.synthesizeWav(
+            var nextDeferred = async(Dispatchers.Default) {
+                OfflineEgyptianVoice.synthesizeAudio(
                     context = this@KaeniService,
-                    text = text,
-                    female = engine == VoiceEngine.OFFLINE_FEMALE,
+                    text = sentences[0],
+                    female = isFemale,
                     speechRate = settings.speechRate
                 )
             }
-            if (isDestroyed || !isActive) return@launch
-            if (wav != null) {
-                KaeniStateHolder.update {
-                    it.copy(activeVoiceEngineLabel = engine.label)
-                }
-                playAudioBytes(wav, "wav")
-            } else {
-                if (isTest) {
-                    KaeniStateHolder.update {
-                        it.copy(
-                            errorMessage =
-                                "الصوت الأوفلاين معرفش ينطق الجملة دي، " +
-                                    "فقالها بصوت الجهاز."
+            var playedAny = false
+            for (i in sentences.indices) {
+                val currentAudio = nextDeferred.await()
+                if (isDestroyed || !isActive) return@launch
+                if (i + 1 < sentences.size) {
+                    val nextSentence = sentences[i + 1]
+                    nextDeferred = async(Dispatchers.Default) {
+                        OfflineEgyptianVoice.synthesizeAudio(
+                            context = this@KaeniService,
+                            text = nextSentence,
+                            female = isFemale,
+                            speechRate = settings.speechRate
                         )
                     }
                 }
-                speakWithDeviceTts(text)
+                if (currentAudio != null) {
+                    playedAny = true
+                    KaeniStateHolder.update {
+                        it.copy(activeVoiceEngineLabel = engine.label)
+                    }
+                    playSynthesizedChunkAndAwait(currentAudio, index = i)
+                } else if (!playedAny && i == 0) {
+                    // First sentence failed offline: seamlessly fall back to device voice
+                    if (isTest) {
+                        KaeniStateHolder.update {
+                            it.copy(
+                                errorMessage =
+                                    "الصوت الأوفلاين معرفش ينطق الجملة دي، " +
+                                        "فقالها بصوت الجهاز."
+                            )
+                        }
+                    }
+                    speakWithDeviceTts(text)
+                    return@launch
+                }
             }
+            if (!isDestroyed && isActive) {
+                rmsAnimJob?.cancel()
+                KaeniStateHolder.update { it.copy(rmsLevel = 0f) }
+                finishSpeech()
+            }
+        }
+    }
+
+    private suspend fun playSynthesizedChunkAndAwait(
+        audio: OfflineEgyptianVoice.SynthesizedAudio,
+        index: Int
+    ) = kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
+        try {
+            val outFile = File(cacheDir, "kaeni_reply_${index % 2}.wav")
+            FileOutputStream(outFile).use { it.write(audio.wavBytes) }
+
+            val player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setWakeMode(this@KaeniService, PowerManager.PARTIAL_WAKE_LOCK)
+                setDataSource(outFile.absolutePath)
+                setOnPreparedListener { mp ->
+                    if (isDestroyed || !cont.isActive) {
+                        stopMediaPlayer()
+                        if (cont.isActive) cont.resumeWith(Result.success(Unit))
+                        return@setOnPreparedListener
+                    }
+                    setState(RobotState.SPEAKING, "بيتكلم")
+                    startRmsEnvelope(audio.rmsEnvelope, audio.envelopeFrameMs)
+                    mp.start()
+                }
+                setOnCompletionListener {
+                    mainHandler.post {
+                        rmsAnimJob?.cancel()
+                        stopMediaPlayer()
+                        if (cont.isActive) cont.resumeWith(Result.success(Unit))
+                    }
+                }
+                setOnErrorListener { _, _, _ ->
+                    mainHandler.post {
+                        rmsAnimJob?.cancel()
+                        stopMediaPlayer()
+                        if (cont.isActive) cont.resumeWith(Result.success(Unit))
+                    }
+                    true
+                }
+                prepareAsync()
+            }
+            mediaPlayer = player
+            cont.invokeOnCancellation {
+                mainHandler.post {
+                    rmsAnimJob?.cancel()
+                    stopMediaPlayer()
+                }
+            }
+        } catch (_: Exception) {
+            rmsAnimJob?.cancel()
+            stopMediaPlayer()
+            if (cont.isActive) cont.resumeWith(Result.success(Unit))
+        }
+    }
+
+    private fun startRmsEnvelope(envelope: FloatArray, frameMs: Int) {
+        rmsAnimJob?.cancel()
+        if (envelope.isEmpty()) return
+        rmsAnimJob = serviceScope.launch {
+            for (level in envelope) {
+                if (!isActive || isDestroyed) break
+                KaeniStateHolder.update { it.copy(rmsLevel = level) }
+                delay(frameMs.toLong())
+            }
+            KaeniStateHolder.update { it.copy(rmsLevel = 0f) }
         }
     }
 
@@ -961,52 +1068,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun playAudioBytes(audioBytes: ByteArray, extension: String) {
-        try {
-            val outFile = File(cacheDir, "kaeni_reply.$extension")
-            FileOutputStream(outFile).use { it.write(audioBytes) }
-
-            val player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                setWakeMode(this@KaeniService, PowerManager.PARTIAL_WAKE_LOCK)
-                setDataSource(outFile.absolutePath)
-                setOnPreparedListener { mp ->
-                    if (isDestroyed) {
-                        stopMediaPlayer()
-                        return@setOnPreparedListener
-                    }
-                    setState(RobotState.SPEAKING, "بيتكلم")
-                    mp.start()
-                }
-                setOnCompletionListener {
-                    mainHandler.post {
-                        stopMediaPlayer()
-                        if (!isDestroyed) finishSpeech()
-                    }
-                }
-                setOnErrorListener { _, _, _ ->
-                    mainHandler.post {
-                        stopMediaPlayer()
-                        if (!isDestroyed) finishSpeech()
-                    }
-                    true
-                }
-                prepareAsync()
-            }
-            mediaPlayer = player
-        } catch (_: Exception) {
-            stopMediaPlayer()
-            finishSpeech(extraDelayMs = 2000L)
-        }
-    }
-
     /** Speech finished: run its follow-up (e.g. listen for the
-     *  morning answer) or return to sleep as before. */
+     *  morning answer or execute pending action) or return to sleep. */
     private fun finishSpeech(extraDelayMs: Long = 0L) {
         val callback = pendingAfterSpeech
         pendingAfterSpeech = null
@@ -1079,9 +1142,12 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             "أهلا بك" to "يا أهلاً بيك"
         )
         for ((from, to) in replacements) {
-            spoken = spoken.replace(Regex("(?<=^|\s)" + Regex.escape(from) + "(?=\s|$|[.!؟?،])"), to)
+            spoken = spoken.replace(
+                Regex("(?<=^|\\s)" + Regex.escape(from) + "(?=\\s|$|[.!؟?،])"),
+                to
+            )
         }
-        return spoken.replace(Regex("\s+"), " ").trim()
+        return spoken.replace(Regex("\\s+"), " ").trim()
     }
 
     private fun speakTestPhrase(engineOverride: VoiceEngine? = null) {
@@ -1092,12 +1158,88 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             pendingAfterSpeech = null
             activeAiJob?.cancel()
             activeTtsJob?.cancel()
+            rmsAnimJob?.cancel()
             stopRecognitionInternal()
-            val sample = "أهلاً يا عمو إسلام، أنا كائني، صاحي ومستنيك. الساعة دلوقتي واحدة ونص، تحب أعملك إيه؟"
+            val name = MemoryStore.userName().ifBlank { "عمو إسلام" }
+            val sample = "أهلاً يا $name، أنا كائني، صاحي ومستنيك. الساعة دلوقتي ${ArabicText.spokenTime()}، تحب أعملك إيه؟"
             KaeniStateHolder.update {
-                it.copy(lastUserText = "اختبار الصوت", lastReplyText = sample, errorMessage = "")
+                it.copy(
+                    lastUserText = "اختبار الصوت",
+                    lastReplyText = sample,
+                    errorMessage = "",
+                    robotMood = RobotMood.HAPPY
+                )
             }
             speak(sample, isTest = true, engineOverride = engineOverride)
+        }
+    }
+
+    // ---- Desk Focus / Pomodoro Ticker ----
+
+    private fun syncFocusTicker() {
+        if (!FocusManager.isActive()) {
+            focusTickerJob?.cancel()
+            focusTickerJob = null
+            KaeniStateHolder.update {
+                if (it.focusActive) {
+                    it.copy(
+                        focusActive = false,
+                        focusProgress = 0f,
+                        focusRemainingLabel = "",
+                        focusIsBreak = false
+                    )
+                } else it
+            }
+            return
+        }
+        if (focusTickerJob?.isActive == true) return
+        focusTickerJob = serviceScope.launch {
+            while (isActive && !isDestroyed) {
+                val completion = FocusManager.checkAndConsumeCompletion()
+                if (completion != null) {
+                    val (wasBreak, sessionsToday) = completion
+                    KaeniStateHolder.update {
+                        it.copy(
+                            focusActive = false,
+                            focusProgress = 0f,
+                            focusRemainingLabel = "",
+                            focusIsBreak = false,
+                            robotMood = if (wasBreak) RobotMood.HAPPY else RobotMood.PROUD
+                        )
+                    }
+                    val message = if (wasBreak) {
+                        "خلص وقت الراحة يا بطل! جاهز نرجع نركز تاني؟"
+                    } else {
+                        "عاش يا بطل! خلصت جلسة التركيز رقم $sessionsToday النهاردة. خدلك راحة 5 دقايق."
+                    }
+                    speak(message, afterSpeech = {
+                        if (settingsRepo.settings.value.followUpListeningEnabled &&
+                            message.trim().endsWith("؟")
+                        ) {
+                            wakeAndListen()
+                        } else {
+                            scheduleReturnToSleep()
+                        }
+                    })
+                    break
+                }
+                val snap = FocusManager.snapshot()
+                if (!snap.active) {
+                    KaeniStateHolder.update {
+                        it.copy(focusActive = false, focusProgress = 0f, focusRemainingLabel = "", focusIsBreak = false)
+                    }
+                    break
+                }
+                KaeniStateHolder.update {
+                    it.copy(
+                        focusActive = true,
+                        focusProgress = snap.progress,
+                        focusRemainingLabel = snap.remainingLabel,
+                        focusIsBreak = snap.isBreak
+                    )
+                }
+                delay(1000L)
+            }
         }
     }
 
@@ -1422,6 +1564,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             awaitingMorningAnswerUntilMs = 0L
             activeAiJob?.cancel()
             activeTtsJob?.cancel()
+            rmsAnimJob?.cancel()
             stopMediaPlayer()
             tts?.stop()
             stopRecognitionInternal()
@@ -1431,6 +1574,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 it.copy(
                     partialTranscript = "",
                     rmsLevel = 0f,
+                    robotMood = if (FocusManager.isActive()) RobotMood.FOCUSED else RobotMood.NEUTRAL,
                     errorMessage = if (clearError) "" else it.errorMessage,
                     isWakeListening = false
                 )
@@ -1660,9 +1804,62 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         KaeniStateHolder.update {
             it.copy(
                 wakeTemplateCount = wakeEngine().templateCount(WakePhrase.KAENI),
-                wakeCustomTemplateCount = wakeEngine().templateCount(WakePhrase.CUSTOM)
+                wakeCustomTemplateCount = wakeEngine().templateCount(WakePhrase.CUSTOM),
+                wakeNegativeTemplateCount = wakeEngine().negativeTemplateCount
             )
         }
+    }
+
+    private fun enrollNegativeWakeSample() {
+        if (!hasMicPermission()) {
+            KaeniStateHolder.update {
+                it.copy(wakeEnrollmentMessage = "اسمح بصلاحية الميكروفون الأول")
+            }
+            return
+        }
+        if (KaeniStateHolder.uiState.value.isEnrollingWakeWord) return
+        cancelScheduledRunnables()
+        activeAiJob?.cancel()
+        activeTtsJob?.cancel()
+        rmsAnimJob?.cancel()
+        stopMediaPlayer()
+        tts?.stop()
+        stopRecognitionInternal()
+        setState(RobotState.SLEEPING, "نايم")
+        KaeniStateHolder.update {
+            it.copy(
+                isEnrollingWakeWord = true,
+                wakeEnrollingPhraseName = "عينة رفض",
+                wakeEnrollmentMessage = "قول الكلمة أو الصوت اللي بيصحيه غلط دلوقتي…",
+                isWakeListening = false
+            )
+        }
+        serviceScope.launch(Dispatchers.IO) {
+            val message = wakeEngine().enrollNegative()
+            mainHandler.post {
+                if (isDestroyed) return@post
+                KaeniStateHolder.update {
+                    it.copy(
+                        isEnrollingWakeWord = false,
+                        wakeEnrollingPhraseName = "",
+                        wakeEnrollmentMessage = message,
+                        wakeNegativeTemplateCount = wakeEngine().negativeTemplateCount
+                    )
+                }
+                maybeScheduleWakeWord()
+            }
+        }
+    }
+
+    private fun clearNegativeWakeSamples() {
+        val message = wakeEngine().clearNegativeTemplates()
+        KaeniStateHolder.update {
+            it.copy(
+                wakeEnrollmentMessage = message,
+                wakeNegativeTemplateCount = 0
+            )
+        }
+        maybeScheduleWakeWord()
     }
 
     private fun enrollWakeWordSample(phrase: WakePhrase) {
@@ -1677,6 +1874,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         cancelScheduledRunnables()
         activeAiJob?.cancel()
         activeTtsJob?.cancel()
+        rmsAnimJob?.cancel()
         stopMediaPlayer()
         tts?.stop()
         stopRecognitionInternal()
@@ -1699,7 +1897,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                         wakeEnrollingPhraseName = "",
                         wakeEnrollmentMessage = message,
                         wakeTemplateCount = wakeEngine().templateCount(WakePhrase.KAENI),
-                        wakeCustomTemplateCount = wakeEngine().templateCount(WakePhrase.CUSTOM)
+                        wakeCustomTemplateCount = wakeEngine().templateCount(WakePhrase.CUSTOM),
+                        wakeNegativeTemplateCount = wakeEngine().negativeTemplateCount
                     )
                 }
                 updateNotification(KaeniStateHolder.uiState.value.robotState)
@@ -1715,6 +1914,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 wakeEnrollmentMessage = message,
                 wakeTemplateCount = wakeEngine().templateCount(WakePhrase.KAENI),
                 wakeCustomTemplateCount = wakeEngine().templateCount(WakePhrase.CUSTOM),
+                wakeNegativeTemplateCount = wakeEngine().negativeTemplateCount,
                 isWakeListening = false
             )
         }
@@ -1730,9 +1930,6 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         val enabled = isWakeListeningEnabled()
         val sleeping = KaeniStateHolder.uiState.value.robotState == RobotState.SLEEPING
         if (enabled && sleeping && hasMicPermission() && isMicBusyForCallOrRecording()) {
-            // Call or another app recording: pause, don't fight for the
-            // mic, and re-check until it is free (the recording callback
-            // also resumes us the moment the other recording stops).
             wakeEngine?.stop()
             if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
                 stopRecognitionInternal()
@@ -1759,11 +1956,6 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             }
             return
         }
-        // Primary path: enrolled on-device engine. It hears «يا كائني»
-        // and the user's own phrase with the phone open in any app or
-        // locked with the screen off, which Google's SpeechRecognizer
-        // cannot do. It runs whenever Kaeni is idle (SLEEPING state),
-        // regardless of which app is in front.
         if (wakeEngine().templateCount > 0) {
             if (currentRecognitionMode == RecognitionMode.WAKE_WORD) {
                 stopRecognitionInternal()
@@ -1772,8 +1964,6 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             KaeniStateHolder.update { it.copy(isWakeListening = true) }
             return
         }
-        // Fallback before enrollment: Google recognizer loop, which
-        // only works with the screen on (or desk mode keeping it on).
         wakeEngine?.stop()
         val screenOffDeadEnd = !powerManager.isInteractive && !settings.deskModeEnabled
         if (screenOffDeadEnd || !SpeechRecognizer.isRecognitionAvailable(this)) {
@@ -1861,32 +2051,22 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         return -1
     }
 
-    private fun normalizeArabic(text: String): String {
-        return text
-            .replace(Regex("[\\u064B-\\u0652\\u0640]"), "")
-            .replace('أ', 'ا')
-            .replace('إ', 'ا')
-            .replace('آ', 'ا')
-            .replace('ى', 'ي')
-            .replace('ة', 'ه')
-            .replace('ئ', 'ي')
-            .replace('ؤ', 'و')
-            .lowercase(Locale.getDefault())
-            .trim()
-    }
+    private fun normalizeArabic(text: String): String = ArabicText.normalize(text)
 
     // ---- AI processing ----
 
     private fun processUserUtterance(userText: String) {
         wakeEngine?.stop()
         val now = System.currentTimeMillis()
-        if (userText.trim() == lastUtteranceText &&
+        val normalizedNow = normalizeArabic(userText)
+        if (normalizedNow.isNotBlank() &&
+            normalizedNow == lastUtteranceNorm &&
             now - lastUtteranceAtMs < DUPLICATE_UTTERANCE_MS
         ) {
             goToSleep(clearError = true)
             return
         }
-        lastUtteranceText = userText.trim()
+        lastUtteranceNorm = normalizedNow
         lastUtteranceAtMs = now
         if (now - lastInteractionTimeMs > CONVERSATION_RESET_MS) {
             conversationHistory.clear()
@@ -1904,64 +2084,64 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         }
         val settings = settingsRepo.settings.value
 
-        // Morning-greeting answer: what he says about his day is
-        // saved to on-device memory, unless it is an actual command
-        // («عندي معاد…»، «فكرني…») which keeps its normal path.
         if (now < awaitingMorningAnswerUntilMs) {
             awaitingMorningAnswerUntilMs = 0L
-            val normalizedAnswer = normalizeArabic(userText)
             val commandLike = listOf(
                 "افتكر", "عندي معاد", "عندي موعد", "فكرني", "ذكرني",
                 "ابعت", "شغل", "افتح", "صحيني", "اعمل منبه", "امسح",
-                "اقرا الاشعارات", "اسمي", "ناديني"
-            ).any { normalizedAnswer.startsWith(it) }
+                "اقرا الاشعارات", "اسمي", "ناديني", "ضيف", "ركز", "ملخص"
+            ).any { normalizedNow.startsWith(it) }
             if (!commandLike) {
-                val negative = normalizedAnswer in listOf(
+                val negative = normalizedNow in listOf(
                     "مفيش", "لا", "تمام", "عادي", "مش عايز", "سيبك",
                     "مفيش حاجه", "يوم عادي"
                 )
                 val reply = if (negative) {
                     "تمام يا صاحبي، يومك يعدي على خير. ناديني وقت ما تحتاجني."
                 } else {
-                    val dayLabel = SimpleDateFormat("EEEE d MMMM", Locale("ar", "EG"))
-                        .format(now)
+                    val dayLabel = SimpleDateFormat("EEEE d MMMM", Locale("ar", "EG")).format(now)
                     MemoryStore.remember("خطة يوم $dayLabel: ${userText.trim()}")
                     "حفظت كلامك عن يومك عندي يا صاحبي. لو عايز تذكير بحاجة " +
                         "قولي «فكرني» وبعدها الوقت والحاجة."
                 }
-                KaeniStateHolder.update { it.copy(lastReplyText = reply) }
+                KaeniStateHolder.update {
+                    it.copy(lastReplyText = reply, robotMood = RobotMood.HAPPY)
+                }
                 speak(reply)
                 return
             }
         }
 
-        // Zero-cost first: everyday talk is answered on-device
-        // instantly, without touching any API quota. Local exchanges
-        // are NOT added to conversation history: they only inflated
-        // the next brain request's input tokens.
         val (batteryPercent, isCharging) = batteryState()
         val local = LocalReplies.tryLocalReply(userText, batteryPercent, isCharging)
         if (local != null) {
-            KaeniStateHolder.update { it.copy(lastReplyText = local.reply) }
-            speak(local.reply)
-            val localAction = local.action
-            if (localAction != null && settings.phoneActionsEnabled) {
-                mainHandler.postDelayed({
-                    if (isDestroyed) return@postDelayed
-                    executePendingAction(localAction)
-                }, 1100L)
+            KaeniStateHolder.update {
+                it.copy(
+                    lastReplyText = local.reply,
+                    robotMood = local.mood ?: RobotMood.HAPPY
+                )
             }
+            speakAndAct(
+                reply = local.reply,
+                action = local.action,
+                phoneActionsEnabled = settings.phoneActionsEnabled,
+                allowFollowUp = settings.followUpListeningEnabled
+            )
             return
         }
 
-        // Habit learning: a question he keeps asking gets a ready
-        // reply from the third time, with no brain and no key.
-        // Time-sensitive questions never reuse an old answer.
         HabitStore.recordQuestion(userText, now)
         val readyReply = HabitStore.readyReply(userText, now)
         if (readyReply != null) {
-            KaeniStateHolder.update { it.copy(lastReplyText = readyReply) }
-            speak(readyReply)
+            KaeniStateHolder.update {
+                it.copy(lastReplyText = readyReply, robotMood = RobotMood.WINKING)
+            }
+            speakAndAct(
+                reply = readyReply,
+                action = null,
+                phoneActionsEnabled = false,
+                allowFollowUp = settings.followUpListeningEnabled
+            )
             return
         }
 
@@ -1976,33 +2156,31 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         activeAiJob = serviceScope.launch {
             var reply: String? = null
             var action: PhoneAction? = null
+            var mood: RobotMood? = null
 
-            // Everyday talk: small offline brain first, zero keys.
-            // Hard questions: free online brains first, because the
-            // 0.5B on-device model is honestly much weaker there.
             if (offlineReady && !hardQuestion) {
-                reply = OfflineBrain.ask(
-                    this@KaeniService, historySnapshot, userText
-                )
+                reply = OfflineBrain.ask(this@KaeniService, historySnapshot, userText)
+                if (reply != null) mood = RobotMood.HAPPY
             }
             if (reply == null) {
                 when (
                     val result = AiClient.ask(
-                        settings, historySnapshot, userText,
-                        reportErrors = offlineReady
+                        settings = settings,
+                        history = historySnapshot,
+                        userPrompt = userText,
+                        reportErrors = offlineReady,
+                        batteryPercent = batteryPercent,
+                        isCharging = isCharging
                     )
                 ) {
                     is AiResult.Success -> {
                         reply = result.reply
                         action = result.action
+                        mood = result.mood
                     }
                     is AiResult.Error -> {
-                        // Online failed (limit / no key / no net):
-                        // the offline brain still gets its chance.
                         if (offlineReady) {
-                            reply = OfflineBrain.ask(
-                                this@KaeniService, historySnapshot, userText
-                            )
+                            reply = OfflineBrain.ask(this@KaeniService, historySnapshot, userText)
                         }
                         if (reply == null) {
                             val message = when {
@@ -2014,7 +2192,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                                 else -> result.userMessage
                             }
                             KaeniStateHolder.update {
-                                it.copy(lastReplyText = message)
+                                it.copy(lastReplyText = message, robotMood = RobotMood.SLEEPY)
                             }
                             showError(message, autoSleepMs = 4500L)
                             return@launch
@@ -2030,16 +2208,63 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 conversationHistory.removeFirst()
             }
             HabitStore.recordReply(userText, finalReply)
-            KaeniStateHolder.update { it.copy(lastReplyText = finalReply) }
-            speak(finalReply)
-            val pendingAction = action
-            if (pendingAction != null) {
-                mainHandler.postDelayed({
-                    if (isDestroyed) return@postDelayed
-                    executePendingAction(pendingAction)
-                }, 1100L)
+            KaeniStateHolder.update {
+                it.copy(
+                    lastReplyText = finalReply,
+                    robotMood = mood ?: RobotMood.NEUTRAL
+                )
             }
+            speakAndAct(
+                reply = finalReply,
+                action = action,
+                phoneActionsEnabled = settings.phoneActionsEnabled,
+                allowFollowUp = settings.followUpListeningEnabled
+            )
         }
+    }
+
+    /**
+     * Speaks the reply first, THEN runs any UI-launching action so Kaeni never
+     * gets cut off mid-sentence. If there is no action and the reply ends with
+     * a question mark (؟), automatically opens the mic once for natural chat.
+     */
+    private fun speakAndAct(
+        reply: String,
+        action: PhoneAction?,
+        phoneActionsEnabled: Boolean,
+        allowFollowUp: Boolean
+    ) {
+        val executableAction = if (phoneActionsEnabled) action else null
+        val isInstantInternal = executableAction != null &&
+            executableAction.type in setOf("FLASHLIGHT", "VOLUME", "REMEMBER", "ADD_NOTE", "ADD_REMINDER", "START_FOCUS", "STOP_FOCUS")
+        if (isInstantInternal && executableAction != null) {
+            executePendingAction(executableAction)
+        }
+        val shouldFollowUp = executableAction == null &&
+            allowFollowUp &&
+            reply.trim().endsWith("؟") &&
+            (System.currentTimeMillis() - lastAutoFollowUpAtMs > AUTO_FOLLOW_UP_COOLDOWN_MS)
+
+        val after: (() -> Unit)? = when {
+            executableAction != null && !isInstantInternal -> {
+                {
+                    if (!isDestroyed) executePendingAction(executableAction)
+                    scheduleReturnToSleep()
+                }
+            }
+            shouldFollowUp -> {
+                {
+                    lastAutoFollowUpAtMs = System.currentTimeMillis()
+                    if (!isDestroyed && !isMicBusyForCallOrRecording()) {
+                        wakeAndListen()
+                    } else {
+                        scheduleReturnToSleep()
+                    }
+                }
+            }
+            else -> null
+        }
+        speak(reply, afterSpeech = after)
     }
 
     private fun batteryState(): Pair<Int?, Boolean> {
@@ -2059,6 +2284,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         when (val res = PhoneActionExecutor.execute(this, action)) {
             is ActionResult.Executed -> {
                 KaeniStateHolder.update { it.copy(statusLabel = res.description) }
+                if (action.type == "START_FOCUS" || action.type == "STOP_FOCUS") {
+                    syncFocusTicker()
+                }
             }
             is ActionResult.Failed -> {
                 KaeniStateHolder.update {
@@ -2100,6 +2328,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_SYNC_SETTINGS = "com.kaeni.assistant.action.SYNC_SETTINGS"
         const val ACTION_ENROLL_WAKE_WORD = "com.kaeni.assistant.action.ENROLL_WAKE_WORD"
         const val ACTION_CLEAR_WAKE_TEMPLATES = "com.kaeni.assistant.action.CLEAR_WAKE_TEMPLATES"
+        const val ACTION_ENROLL_NEGATIVE_WAKE = "com.kaeni.assistant.action.ENROLL_NEGATIVE_WAKE"
+        const val ACTION_CLEAR_NEGATIVE_WAKE = "com.kaeni.assistant.action.CLEAR_NEGATIVE_WAKE"
         const val EXTRA_WAKE_PHRASE = "com.kaeni.assistant.extra.WAKE_PHRASE"
         const val ACTION_REMINDER = "com.kaeni.assistant.action.REMINDER"
         const val EXTRA_REMINDER_TEXT = "com.kaeni.assistant.extra.REMINDER_TEXT"
@@ -2111,9 +2341,6 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             "com.kaeni.assistant.action.TEST_OFFLINE_BRAIN"
 
         private const val NOTIFICATION_ID = 1001
-        // Desk mode: brief pause so the Power press finishes, then the
-        // face comes back. A second press inside the escape window
-        // suppresses relaunching for a while (user really wants lock).
         private const val DESK_RELAUNCH_DELAY_MS = 600L
         private const val DESK_RELAUNCH_ESCAPE_WINDOW_MS = 4_000L
         private const val DESK_RELAUNCH_SUPPRESS_MS = 5 * 60_000L
@@ -2124,6 +2351,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         private const val MORNING_GREETING_DELAY_MS = 1_200L
         private const val MORNING_ANSWER_WINDOW_MS = 2 * 60 * 1000L
         private const val FIRST_UNLOCK_MIN_GAP_MS = 45 * 60 * 1000L
+        private const val AUTO_FOLLOW_UP_COOLDOWN_MS = 12_000L
 
         fun sendAction(
             context: Context,
@@ -2145,13 +2373,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                     context.startService(intent)
                 }
             } catch (_: Exception) {
-                // Android 12+ can refuse a background foreground-service
-                // start (ForegroundServiceStartNotAllowedException) when
-                // the app has neither the battery exemption nor the
-                // overlay permission. Never crash over it: Kaeni revives
-                // next time the app is opened.
+                // Android 12+ can refuse a background foreground-service start.
             }
         }
     }
 }
-

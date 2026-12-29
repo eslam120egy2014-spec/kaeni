@@ -3,15 +3,25 @@ package com.kaeni.assistant.actions
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.provider.Telephony
+import com.kaeni.assistant.ai.FocusManager
 import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.KaeniStateHolder
+import com.kaeni.assistant.data.MemoryStore
+import com.kaeni.assistant.data.QuickNotesStore
+import com.kaeni.assistant.data.ReminderStore
 import com.kaeni.assistant.home.HomeAssistantClient
+import com.kaeni.assistant.model.RobotMood
+import com.kaeni.assistant.util.ArabicText
 import org.json.JSONObject
+import java.util.Calendar
 import java.util.Locale
 
 /**
@@ -22,46 +32,88 @@ data class PhoneAction(
     val json: JSONObject
 )
 
+data class ParsedAiTags(
+    val cleanText: String,
+    val action: PhoneAction?,
+    val mood: RobotMood?
+)
+
 sealed class ActionResult {
     data class Executed(val description: String) : ActionResult()
     data class Failed(val reason: String) : ActionResult()
 }
 
 /**
- * Executes safe Level-1 Android actions via official Intents (no Accessibility service required):
+ * Executes safe Level-1 Android actions via official Intents & APIs (no Accessibility service required):
  * - Open any installed app (Arabic & English fuzzy matching + Egypt popular app aliases)
  * - Open Google Maps to a specific address / start navigation
  * - Open Uber (with optional dropoff destination deep link)
  * - Set alarms and countdown timers
  * - Search YouTube or Google
- * - Open Dialer or WhatsApp chat
+ * - Open Dialer or WhatsApp chat (by number or spoken contact name)
+ * - Hardware controls: flashlight torch & media/alarm volume
+ * - Kaeni smart actions: remember facts, internal reminders, quick shopping notes, focus sessions
  */
 object PhoneActionExecutor {
 
     /**
-     * Extracts an optional [[ACTION:{...}]] tag from the AI reply and returns the clean spoken text.
-     * Uses plain string scanning instead of regex so Android's ICU engine never throws and nested JSON works safely.
+     * Extracts optional [[ACTION:{...}]] and [[MOOD:...]] tags from an AI reply
+     * using safe string scanning (no catastrophic regex backtracking).
      */
-    fun parseFromReply(rawReply: String): Pair<String, PhoneAction?> {
+    fun parseTags(rawReply: String): ParsedAiTags {
+        var text = rawReply
+        var mood: RobotMood? = null
+
+        // Extract [[MOOD:...]]
+        val moodStart = "[[MOOD:"
+        val mIdx = text.indexOf(moodStart, ignoreCase = true)
+        if (mIdx >= 0) {
+            val endIdx = text.indexOf("]]", startIndex = mIdx + moodStart.length)
+            if (endIdx >= 0) {
+                val rawMood = text.substring(mIdx + moodStart.length, endIdx)
+                mood = RobotMood.fromTag(rawMood)
+                text = text.substring(0, mIdx) + " " + text.substring(endIdx + 2)
+            } else {
+                text = text.substring(0, mIdx)
+            }
+        }
+
+        // Extract [[ACTION:{...}]]
         val startMarker = "[[ACTION:"
         val endMarker = "]]"
-        val startIdx = rawReply.indexOf(startMarker)
-        if (startIdx < 0) return rawReply.trim() to null
-        val jsonStart = startIdx + startMarker.length
-        val endIdx = rawReply.indexOf(endMarker, startIndex = jsonStart)
-        if (endIdx < 0) {
-            return rawReply.substring(0, startIdx).trim() to null
+        val startIdx = text.indexOf(startMarker)
+        var action: PhoneAction? = null
+        if (startIdx >= 0) {
+            val jsonStart = startIdx + startMarker.length
+            val endIdx = text.indexOf(endMarker, startIndex = jsonStart)
+            if (endIdx < 0) {
+                text = text.substring(0, startIdx)
+            } else {
+                val jsonStr = text.substring(jsonStart, endIdx).trim()
+                text = text.substring(0, startIdx) + " " + text.substring(endIdx + endMarker.length)
+                action = try {
+                    val obj = JSONObject(jsonStr)
+                    val type = obj.optString("type").trim().uppercase(Locale.US)
+                    if (type.isNotBlank()) PhoneAction(type, obj) else null
+                } catch (_: Exception) {
+                    null
+                }
+            }
         }
-        val jsonStr = rawReply.substring(jsonStart, endIdx).trim()
-        val cleanText = (rawReply.substring(0, startIdx) + " " + rawReply.substring(endIdx + endMarker.length)).trim()
-        val action = try {
-            val obj = JSONObject(jsonStr)
-            val type = obj.optString("type").trim().uppercase(Locale.US)
-            if (type.isNotBlank()) PhoneAction(type, obj) else null
-        } catch (_: Exception) {
-            null
-        }
-        return cleanText to action
+
+        return ParsedAiTags(
+            cleanText = text.replace(Regex("\\s+"), " ").trim(),
+            action = action,
+            mood = mood
+        )
+    }
+
+    /**
+     * Backward-compatible helper returning clean spoken text + optional PhoneAction.
+     */
+    fun parseFromReply(rawReply: String): Pair<String, PhoneAction?> {
+        val parsed = parseTags(rawReply)
+        return parsed.cleanText to parsed.action
     }
 
     fun execute(context: Context, action: PhoneAction): ActionResult {
@@ -103,10 +155,109 @@ object PhoneActionExecutor {
                     target = action.json.optString("target"),
                     turnOn = action.json.optBoolean("on", true)
                 )
+                "FLASHLIGHT" -> toggleFlashlight(context, action.json.optBoolean("on", true))
+                "VOLUME" -> adjustVolume(context, action.json.optString("action"))
+                "REMEMBER" -> {
+                    val fact = action.json.optString("text").trim()
+                    if (fact.isNotBlank() && MemoryStore.remember(fact)) {
+                        ActionResult.Executed("اتحفظت في الذاكرة")
+                    } else {
+                        ActionResult.Executed("موجودة في الذاكرة أصلاً")
+                    }
+                }
+                "ADD_NOTE" -> {
+                    val raw = action.json.optString("text").ifBlank { action.json.optString("items") }
+                    val items = QuickNotesStore.splitSpokenList(raw)
+                    val added = QuickNotesStore.addItems(items)
+                    if (added.isNotEmpty()) {
+                        ActionResult.Executed("اتضافت للقائمة: ${added.joinToString("، ")}")
+                    } else {
+                        ActionResult.Executed("موجودة في القائمة أصلاً")
+                    }
+                }
+                "ADD_REMINDER" -> addAiReminder(action.json)
+                "START_FOCUS" -> {
+                    val mins = action.json.optInt("minutes", 25).coerceIn(1, 180)
+                    val isBreak = action.json.optBoolean("isBreak", false)
+                    FocusManager.start(minutes = mins, isBreak = isBreak)
+                    ActionResult.Executed(if (isBreak) "بدأت راحة $mins دقيقة" else "بدأت جلسة تركيز $mins دقيقة")
+                }
+                "STOP_FOCUS" -> {
+                    FocusManager.stop()
+                    ActionResult.Executed("اتوقفت جلسة التركيز")
+                }
                 else -> ActionResult.Failed("الأمر ده غير مدعوم حالياً.")
             }
         } catch (e: Exception) {
             ActionResult.Failed("معرفتش أنفذ الأمر: ${e.localizedMessage ?: "خطأ"}")
+        }
+    }
+
+    private fun toggleFlashlight(context: Context, on: Boolean): ActionResult {
+        return try {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return ActionResult.Failed("الموبايل ده مفيهوش فلاش.")
+            cm.setTorchMode(cameraId, on)
+            ActionResult.Executed(if (on) "الكشاف اشتغل" else "الكشاف اتطفى")
+        } catch (_: Exception) {
+            ActionResult.Failed("معرفتش أتحكم في الكشاف دلوقتي.")
+        }
+    }
+
+    private fun adjustVolume(context: Context, mode: String): ActionResult {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return when (mode.lowercase(Locale.US)) {
+            "up", "higher", "louder" -> {
+                repeat(2) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                }
+                ActionResult.Executed("عليت الصوت")
+            }
+            "down", "lower", "quieter" -> {
+                repeat(2) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                }
+                ActionResult.Executed("وطيت الصوت")
+            }
+            "mute", "silent" -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                ActionResult.Executed("كتمت الصوت")
+            }
+            "unmute" -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
+                ActionResult.Executed("رجعت الصوت")
+            }
+            else -> ActionResult.Failed("أمر صوت مش مفهوم.")
+        }
+    }
+
+    private fun addAiReminder(json: JSONObject): ActionResult {
+        val text = json.optString("text").trim()
+        if (text.isBlank()) return ActionResult.Failed("نص التذكير فاضي.")
+        val triggerAt = when {
+            json.has("delayMinutes") && json.optInt("delayMinutes", 0) > 0 ->
+                System.currentTimeMillis() + json.optInt("delayMinutes") * 60_000L
+            json.has("hour") -> {
+                val cal = Calendar.getInstance().apply {
+                    add(Calendar.DAY_OF_YEAR, json.optInt("dayOffset", 0).coerceIn(0, 365))
+                    set(Calendar.HOUR_OF_DAY, json.optInt("hour").coerceIn(0, 23))
+                    set(Calendar.MINUTE, json.optInt("minute", 0).coerceIn(0, 59))
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                if (cal.timeInMillis <= System.currentTimeMillis()) cal.add(Calendar.DAY_OF_YEAR, 1)
+                cal.timeInMillis
+            }
+            else -> return ActionResult.Failed("وقت التذكير مش واضح.")
+        }
+        val saved = ReminderStore.add(text, triggerAt)
+        return if (saved != null) {
+            ActionResult.Executed("اتحفظ تذكير: $text")
+        } else {
+            ActionResult.Failed("معرفتش أحفظ التذكير.")
         }
     }
 
@@ -468,19 +619,7 @@ object PhoneActionExecutor {
         return ActionResult.Failed("ملقتش تطبيق باسم «$rawName» على الموبايل.")
     }
 
-    private fun normalize(text: String): String {
-        return text
-            .replace(Regex("[\\u064B-\\u0652\\u0640]"), "")
-            .replace('أ', 'ا')
-            .replace('إ', 'ا')
-            .replace('آ', 'ا')
-            .replace('ى', 'ي')
-            .replace('ة', 'ه')
-            .replace('ئ', 'ي')
-            .replace('ؤ', 'و')
-            .lowercase(Locale.getDefault())
-            .trim()
-    }
+    private fun normalize(text: String): String = ArabicText.normalizeName(text)
 
     private val APP_ALIASES: Map<String, String> = mapOf(
         "اوبر" to "com.ubercab",
@@ -530,4 +669,3 @@ object PhoneActionExecutor {
         "amazon" to "com.amazon.mShop.android.shopping"
     )
 }
-

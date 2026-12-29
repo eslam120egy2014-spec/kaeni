@@ -4,26 +4,34 @@ import com.kaeni.assistant.actions.PhoneAction
 import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.MemoryStore
 import com.kaeni.assistant.data.NotificationInbox
+import com.kaeni.assistant.data.QuickNotesStore
 import com.kaeni.assistant.data.ReminderStore
+import com.kaeni.assistant.model.RobotMood
+import com.kaeni.assistant.util.ArabicText
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import kotlin.random.Random
 
 data class LocalReply(
     val reply: String,
-    val action: PhoneAction? = null
+    val action: PhoneAction? = null,
+    val mood: RobotMood? = null
 )
 
 /**
- * Instant on-device answers for everyday talk: greetings, time, date,
- * battery, jokes, timer, alarm, opening apps, YouTube/web search,
- * dialing, simple math, questions about Kaeni himself, and small talk.
- * These never touch any API, so they cost zero quota and work with no
- * internet and no key. Only real questions that need thinking return
- * null and go to the AI brain.
+ * Instant zero-cost on-device intelligence for Egyptian Arabic:
+ * greetings, moods, daily briefing, shopping/tasks list, desk focus/Pomodoro,
+ * internal reminders, memory, WhatsApp by name, smart home, notifications,
+ * flashlight, volume, timer, alarm, opening apps, YouTube/web search, dialing,
+ * math, percentages, bill splitting, unit conversions, coin/dice/choice picker,
+ * non-repeating jokes & facts, and small talk.
  */
 object LocalReplies {
+
+    private var jokeBag = mutableListOf<String>()
+    private var factBag = mutableListOf<String>()
 
     fun tryLocalReply(
         rawText: String,
@@ -32,118 +40,126 @@ object LocalReplies {
     ): LocalReply? {
         var text = normalize(rawText)
         if (text.isBlank()) return null
-        // Strip the wake phrase so «يا كائني الساعة كام» matches like
-        // «الساعة كام» instead of falling through to the paid brain.
-        text = stripWakePhrase(text)
-        if (text.isBlank()) return LocalReply("أيوه يا صاحبي، أنا سامعك. عايز إيه؟")
+        text = ArabicText.stripWakePhrase(text)
+        if (text.isBlank()) return LocalReply("أيوه يا صاحبي، أنا سامعك. عايز إيه؟", mood = RobotMood.CURIOUS)
         val words = text.split(" ").filter { it.isNotBlank() }
 
-        // Assistant extras first, all on-device: memory, WhatsApp to a
-        // named contact, the Roborock vacuum / smart home, and the
-        // notification inbox. None of these burn any API quota.
-        // Internal reminders before memory/timer: «فكرني بكرة
-        // الساعة خمسة بمعاد الدكتور» is a Kaeni reminder, while
-        // «فكرني بمعاد الدكتور» (no time) stays a memory fact and
-        // «فكرني بعد عشر دقايق» (no text) stays a phone timer.
+        // 1. Creative smart local skills (all zero API cost)
+        dailyBriefReply(text, batteryPercent, isCharging)?.let { return it }
+        focusReply(text)?.let { return it }
+        notesReply(rawText, text)?.let { return it }
+        hardwareReply(text)?.let { return it }
+        funPickerReply(rawText, text)?.let { return it }
+
+        // 2. Existing assistant extras
         reminderReply(rawText, text)?.let { return it }
         memoryReply(rawText, text)?.let { return it }
         whatsappReply(rawText, text)?.let { return it }
         homeReply(text)?.let { return it }
         notificationsReply(text)?.let { return it }
 
-        // Actions with numbers / app names first.
+        // 3. Actions with numbers / app names
         timerReply(text)?.let { return it }
         alarmReply(text)?.let { return it }
         dialReply(text)?.let { return it }
         openReply(text)?.let { return it }
         searchReply(text)?.let { return it }
 
-        // Battery
+        // 4. Battery
         if (text.contains("بطاريه") || text.contains("الشحن كام") ||
             text.contains("فاضل شحن") || text.contains("نسبه الشحن")
         ) {
-            return LocalReply(batteryReply(batteryPercent, isCharging))
+            val mood = if (batteryPercent != null && batteryPercent <= 20 && !isCharging) {
+                RobotMood.SAD
+            } else if (isCharging) {
+                RobotMood.HAPPY
+            } else {
+                RobotMood.NEUTRAL
+            }
+            return LocalReply(batteryReply(batteryPercent, isCharging), mood = mood)
         }
 
-        // Weather: honest answer, no network burned guessing.
+        // 5. Weather: honest offline answer
         if (text.contains("الجو") || text.contains("الطقس") ||
             text.contains("هتمطر") || text.contains("درجه الحراره") ||
             text.contains("الجو حر") || text.contains("الجو برد")
         ) {
-            return LocalReply("معرفش الجو من غير نت يا صاحبي، أنا شغال على الجهاز بس. افتح تطبيق الطقس وهتعرف على طول.")
+            return LocalReply(
+                "معرفش الجو من غير نت يا صاحبي، أنا شغال على الجهاز بس. افتح تطبيق الطقس وهتعرف على طول.",
+                mood = RobotMood.CURIOUS
+            )
         }
 
-        // Time
+        // 6. Time & date
         if (text.contains("الساعه كام") || text.contains("كام الساعه") ||
             text.contains("الوقت كام") || text.contains("الوقت ايه") ||
             text.contains("قولي الوقت") ||
             (words.size <= 4 && text.contains("الساعه"))
         ) {
-            return LocalReply(timeReply())
+            return LocalReply(timeReply(), mood = RobotMood.NEUTRAL)
         }
-
-        // Date / day
         if (text.contains("النهارده ايه") || text.contains("اليوم ايه") ||
             text.contains("تاريخ النهارده") || text.contains("كام في الشهر") ||
             text.contains("ايه التاريخ") || text.contains("احنا يوم ايه") ||
             text.contains("يوم ايه النهارده") || text.contains("الشهر ايه") ||
             text.contains("سنه كام") || text.contains("احنا في سنه")
         ) {
-            return LocalReply(dateReply())
+            return LocalReply(dateReply(), mood = RobotMood.NEUTRAL)
         }
         if (text.contains("بكره ايه") || text.contains("تاريخ بكره") ||
             text.contains("بكره يوم ايه")
         ) {
-            return LocalReply(tomorrowReply())
+            return LocalReply(tomorrowReply(), mood = RobotMood.NEUTRAL)
         }
 
-        // Simple math
+        // 7. Unit conversion, percentages, bill split & simple math
+        unitConversionReply(text)?.let { return it }
+        percentageReply(rawText, text)?.let { return it }
         mathReply(text)?.let { return it }
 
-        // Joke / fact / "say something"
+        // 8. Non-repeating jokes & facts
         if (text.contains("نكته") || text.contains("ضحكني") ||
             text.contains("قول حاجه تضحك")
         ) {
-            return LocalReply(JOKES.random())
+            return LocalReply(nextJoke(), mood = RobotMood.LAUGHING)
         }
         if (text.contains("معلومه") || text.contains("حكمه") ||
             text == "قول حاجه" || text == "قولي حاجه"
         ) {
-            return LocalReply(FACTS.random())
+            return LocalReply(nextFact(), mood = RobotMood.CURIOUS)
         }
 
-        // About Kaeni himself
+        // 9. About Kaeni himself
         aboutReply(text, words)?.let { return it }
 
-        // Greetings (a bit wider than before, still short utterances)
+        // 10. Greetings
         if (words.size <= 6) {
             when {
                 text.contains("السلام عليكم") || text.contains("سلام عليكم") ->
-                    return LocalReply("وعليكم السلام يا صاحبي، أهلاً بيك.")
+                    return LocalReply("وعليكم السلام يا صاحبي، أهلاً بيك.", mood = RobotMood.HAPPY)
                 text.contains("صباح الخير") || text.contains("صباح الفل") ||
                     text.contains("صباح النور") || text == "صباحو" ->
-                    return LocalReply("صباح الفل عليك يا صاحبي، يومك سعيد إن شاء الله.")
+                    return LocalReply("صباح الفل عليك يا صاحبي، يومك سعيد إن شاء الله.", mood = RobotMood.HAPPY)
                 text.contains("مساء الخير") || text.contains("مساء الفل") ||
                     text.contains("مساء النور") ->
-                    return LocalReply("مساء الفل عليك يا صاحبي.")
+                    return LocalReply("مساء الفل عليك يا صاحبي.", mood = RobotMood.HAPPY)
                 text.contains("ازيك") || text.contains("عامل ايه") ||
                     text.contains("اخبارك") || text.contains("ايه الاخبار") ||
                     text.contains("عامل ايه النهارده") ->
-                    return LocalReply("أنا تمام وزي الفل، إنت عامل إيه؟")
+                    return LocalReply("أنا تمام وزي الفل، إنت عامل إيه؟", mood = RobotMood.HAPPY)
                 text.startsWith("اهلا") || text.startsWith("هاي") ||
                     text.startsWith("هالو") || text == "سلام" ->
-                    return LocalReply("أهلاً بيك يا صاحبي، أنا سامعك.")
+                    return LocalReply("أهلاً بيك يا صاحبي، أنا سامعك.", mood = RobotMood.HAPPY)
                 text.contains("شكرا") || text.contains("تسلم") ||
                     text.contains("ربنا يخليك") ->
-                    return LocalReply("العفو يا صاحبي، أنا موجود على طول.")
+                    return LocalReply("العفو يا صاحبي، أنا موجود على طول.", mood = RobotMood.LOVE)
                 text.contains("مع السلامه") || text.startsWith("باي") ||
                     text.contains("تصبح علي خير") || text.contains("انا ماشي") ->
-                    return LocalReply("مع السلامة يا صاحبي، ناديني وقت ما تحتاجني.")
+                    return LocalReply("مع السلامة يا صاحبي، ناديني وقت ما تحتاجني.", mood = RobotMood.SLEEPY)
             }
         }
 
-        // Small talk: short utterances only, so real questions still
-        // reach the brain.
+        // 11. Small talk (short utterances only)
         if (words.size <= 5) {
             smallTalkReply(text)?.let { return it }
         }
@@ -151,24 +167,289 @@ object LocalReplies {
         return null
     }
 
-    /**
-     * On-device memory commands: «افتكر إن...»، «فكرني بكذا»,
-     * «اسمي كذا» / «ناديني كذا»، «عندي معاد...»، «انت فاكر إيه عني»،
-     * «مواعيدي إيه»، «امسح ذاكرتك». Payloads are taken from the raw
-     * utterance so names and facts keep their real spelling.
-     */
+    // ---- Smart Daily Briefing ----
+
+    private fun dailyBriefReply(text: String, batteryPercent: Int?, isCharging: Boolean): LocalReply? {
+        val asksBrief = text.contains("ملخص يومي") || text.contains("ملخص اليوم") ||
+            text.contains("اخبار يومي") || text.contains("عندي ايه النهارده") ||
+            text.contains("ورايا ايه النهارده") || text.contains("تقرير اليوم")
+        if (!asksBrief) return null
+
+        val parts = mutableListOf<String>()
+        val name = runCatching { MemoryStore.userName() }.getOrDefault("").ifBlank { "صاحبي" }
+        parts += "تمام يا $name، النهاردة ${SimpleDateFormat("EEEE d MMMM", Locale("ar", "EG")).format(Calendar.getInstance().time)}"
+
+        if (batteryPercent != null) {
+            parts += "البطارية $batteryPercent في المية" + if (isCharging) " وبتشحن" else ""
+        }
+
+        val dueToday = runCatching { ReminderStore.dueToday() }.getOrDefault(emptyList())
+        if (dueToday.isNotEmpty()) {
+            parts += "عندك ${dueToday.size} تذكير النهاردة، أولهم ${dueToday.first().text}"
+        } else {
+            parts += "مفيش تذكيرات مسجلة النهاردة"
+        }
+
+        val notesCount = runCatching { QuickNotesStore.items().size }.getOrDefault(0)
+        if (notesCount > 0) parts += "في قائمة الطلبات $notesCount حاجة"
+
+        val notifCount = runCatching { NotificationInbox.items().size }.getOrDefault(0)
+        if (notifCount > 0) parts += "عندك $notifCount إشعار مهم محفوظ"
+
+        val focusDone = runCatching { FocusManager.completedToday() }.getOrDefault(0)
+        if (focusDone > 0) parts += "وخلصت $focusDone جلسة تركيز"
+
+        return LocalReply(parts.joinToString("، ") + ".", mood = RobotMood.PROUD)
+    }
+
+    // ---- Desk Focus / Pomodoro Companion ----
+
+    private fun focusReply(text: String): LocalReply? {
+        val isStop = (text.contains("وقف") || text.contains("اوقف") || text.contains("الغي") || text.contains("انهاء")) &&
+            (text.contains("التركيز") || text.contains("تركيز") || text.contains("بومودورو") || text.contains("المذاكره"))
+        if (isStop) {
+            return LocalReply(
+                reply = "وقفت جلسة التركيز يا صاحبي، خد نفسك وارتاح.",
+                action = PhoneAction("STOP_FOCUS", JSONObject()),
+                mood = RobotMood.HAPPY
+            )
+        }
+
+        val asksRemaining = (text.contains("فاضل") || text.contains("باقي") || text.contains("كام")) &&
+            (text.contains("التركيز") || text.contains("تركيز") || text.contains("بومودورو") || text.contains("الراحه") || text.contains("البريك"))
+        if (asksRemaining) {
+            return LocalReply(FocusManager.remainingSpoken(), mood = RobotMood.FOCUSED)
+        }
+
+        val isBreak = text.startsWith("بريك") || text.contains("خد راحه") || text.contains("وقت راحه") ||
+            text.contains("جلسه راحه") || text.contains("اعمل بريك")
+        if (isBreak) {
+            val mins = extractMinutesFromText(text, defaultMinutes = 5)
+            return LocalReply(
+                reply = "تمام، خدلك راحة $mins دقيقة وافصل شوية، وهقولك لما تخلص.",
+                action = PhoneAction("START_FOCUS", JSONObject().put("minutes", mins).put("isBreak", true)),
+                mood = RobotMood.HAPPY
+            )
+        }
+
+        val isFocus = text.contains("جلسه تركيز") || text.contains("ركز معايا") ||
+            text.contains("بومودورو") || text.contains("pomodoro") ||
+            text.contains("جلسه مذاكره") || text.contains("وقت مذاكره") ||
+            text.contains("شغل تركيز") || text.contains("ابدا تركيز")
+        if (isFocus) {
+            val mins = extractMinutesFromText(text, defaultMinutes = 25)
+            return LocalReply(
+                reply = "عاش! بدأنا جلسة تركيز $mins دقيقة. ركز في شغلك وأنا صاحي معاك.",
+                action = PhoneAction("START_FOCUS", JSONObject().put("minutes", mins).put("isBreak", false)),
+                mood = RobotMood.FOCUSED
+            )
+        }
+        return null
+    }
+
+    private fun extractMinutesFromText(text: String, defaultMinutes: Int): Int {
+        val durSec = ArabicText.parseDurationSeconds(text)
+        if (durSec != null && durSec >= 60) {
+            return (durSec / 60).coerceIn(1, 180)
+        }
+        val num = ArabicText.extractNumber(text)
+        return (num ?: defaultMinutes).coerceIn(1, 180)
+    }
+
+    // ---- Voice Shopping & Quick Tasks List ----
+
+    private fun notesReply(rawText: String, text: String): LocalReply? {
+        val isListContext = text.contains("قائمه") || text.contains("قايمه") ||
+            text.contains("الطلبات") || text.contains("المشتريات") || text.contains("اللست") ||
+            text.contains("مهامي")
+
+        if (isListContext && (text.contains("امسح") || text.contains("فضي")) &&
+            !text.contains(" من ") && !text.contains("شيل ")
+        ) {
+            QuickNotesStore.clearAll()
+            return LocalReply("مسحت قائمة الطلبات كلها يا صاحبي.", mood = RobotMood.HAPPY)
+        }
+
+        val removeMatch = Regex("""(?:شيل|امسح|احذف)\s+(.+?)(?:\s+من\s+(?:القائمه|القايمه|الطلبات|المشتريات|اللست))?$""")
+            .find(text)
+        if (removeMatch != null && (isListContext || text.contains(" من "))) {
+            val target = removeMatch.groupValues[1].trim()
+            if (target.isNotBlank() && target != "ذاكرتك" && target != "التذكيرات" && target != "الاشعارات") {
+                val removed = QuickNotesStore.removeByText(target)
+                return if (removed != null) {
+                    LocalReply("شيلت «$removed» من القائمة يا صاحبي.", mood = RobotMood.HAPPY)
+                } else {
+                    LocalReply("ملقتش «$target» في القائمة يا صاحبي.", mood = RobotMood.CURIOUS)
+                }
+            }
+        }
+
+        if (isListContext && (text.contains("ايه") || text.contains("اقرا") || text.contains("قولي") ||
+                text.contains("فيها") || text == "مهامي")
+        ) {
+            return LocalReply(QuickNotesStore.spokenSummary(), mood = RobotMood.CURIOUS)
+        }
+        if (text.contains("عايز اشتري ايه") || text.contains("محتاج اشتري ايه")) {
+            return LocalReply(QuickNotesStore.spokenSummary(), mood = RobotMood.CURIOUS)
+        }
+
+        val rawClean = ArabicText.stripRawWakePhrase(rawText)
+        val addPatterns = listOf(
+            Regex("""^(?:ضيف|ضف|اضف|حط)\s+(.+?)\s+(?:في|فى|على|علي|ل|إلى|الي)\s*(?:قائمة|قايمة|القائمة|القايمة|الطلبات|المشتريات|اللست|مهامي).*$"""),
+            Regex("""^(?:ضيف|ضف|اضف)\s+(?:للقائمة|للقايمة|للطلبات)\s+(.+)$"""),
+            Regex("""^(?:اكتب عندك|زود عندك|هاتلي)\s+(.+)$""")
+        )
+        for (pattern in addPatterns) {
+            val payload = pattern.find(rawClean)?.groupValues?.get(1)?.trim()
+            if (!payload.isNullOrBlank()) {
+                val items = QuickNotesStore.splitSpokenList(payload)
+                val added = QuickNotesStore.addItems(items)
+                return if (added.isNotEmpty()) {
+                    LocalReply("سجلت في القائمة: ${added.joinToString("، و")}.", mood = RobotMood.HAPPY)
+                } else {
+                    LocalReply("دول موجودين في القائمة أصلاً يا صاحبي.", mood = RobotMood.WINKING)
+                }
+            }
+        }
+        return null
+    }
+
+    // ---- Hardware Controls (Flashlight & Volume) ----
+
+    private fun hardwareReply(text: String): LocalReply? {
+        if (text.contains("كشاف") || text.contains("فلاش") || text == "نورلي" || text == "نور لى") {
+            val turnOff = text.contains("اطفي") || text.contains("اقفل") || text.contains("وقف")
+            return LocalReply(
+                reply = if (turnOff) "طفيت الكشاف يا صاحبي." else "شغلت الكشاف، نور لك.",
+                action = PhoneAction("FLASHLIGHT", JSONObject().put("on", !turnOff)),
+                mood = if (turnOff) RobotMood.NEUTRAL else RobotMood.HAPPY
+            )
+        }
+        return when {
+            text.contains("علي الصوت") || text.contains("ارفع الصوت") || text.contains("زود الصوت") ->
+                LocalReply("عليتلك الصوت.", PhoneAction("VOLUME", JSONObject().put("action", "up")), RobotMood.HAPPY)
+            text.contains("وطي الصوت") || text.contains("قلل الصوت") || text.contains("خفض الصوت") ->
+                LocalReply("وطيتلك الصوت.", PhoneAction("VOLUME", JSONObject().put("action", "down")), RobotMood.NEUTRAL)
+            text.contains("اكتم الصوت") || text.contains("كتم الصوت") || text == "ميوت" ->
+                LocalReply("كتمت الصوت يا صاحبي.", PhoneAction("VOLUME", JSONObject().put("action", "mute")), RobotMood.SLEEPY)
+            text.contains("رجع الصوت") || text.contains("فك الكتم") ->
+                LocalReply("رجعت الصوت تاني.", PhoneAction("VOLUME", JSONObject().put("action", "unmute")), RobotMood.HAPPY)
+            else -> null
+        }
+    }
+
+    // ---- Fun Desk Robot Helpers (Coin, Dice, Random Number, Choice Picker) ----
+
+    private fun funPickerReply(rawText: String, text: String): LocalReply? {
+        if (text.contains("ارمي عمله") || text.contains("ملك ولا كتابه") || text.contains("قرعه")) {
+            val side = if (Random.nextBoolean()) "ملك" else "كتابة"
+            return LocalReply("رميت العملة وطلعت $side يا صاحبي!", mood = RobotMood.SURPRISED)
+        }
+        if (text.contains("ارمي زهر") || text.contains("ارمي نرد") || text == "نرد" || text == "زهر") {
+            val roll = Random.nextInt(1, 7)
+            return LocalReply("الزهر طلع $roll!", mood = RobotMood.HAPPY)
+        }
+        if (text.contains("رقم عشوائي") || text.contains("اختار رقم")) {
+            val nums = ArabicText.extractNumbers(text).map { it.toInt() }
+            val (minV, maxV) = when {
+                nums.size >= 2 -> minOf(nums[0], nums[1]) to maxOf(nums[0], nums[1])
+                nums.size == 1 && nums[0] > 1 -> 1 to nums[0]
+                else -> 1 to 10
+            }
+            val pick = Random.nextInt(minV, maxV + 1)
+            return LocalReply("اختارلك رقم $pick.", mood = RobotMood.WINKING)
+        }
+        val choiceMatch = Regex("""(?:اختار|أختار|اختر)\s+(?:بين|ما بين)\s+(.+?)\s+(?:ولا|أو|او|و)\s+(.+)$""")
+            .find(ArabicText.stripRawWakePhrase(rawText))
+        if (choiceMatch != null) {
+            val a = choiceMatch.groupValues[1].trim().replace(Regex("[؟?!.،,؛:]+$"), "")
+            val b = choiceMatch.groupValues[2].trim().replace(Regex("[؟?!.،,؛:]+$"), "")
+            if (a.isNotBlank() && b.isNotBlank()) {
+                val pick = if (Random.nextBoolean()) a else b
+                return LocalReply("أنا شايف تختار $pick يا صاحبي، توكل على الله!", mood = RobotMood.WINKING)
+            }
+        }
+        return null
+    }
+
+    // ---- Smart Unit Conversion & Percentages ----
+
+    private fun unitConversionReply(text: String): LocalReply? {
+        val nums = ArabicText.extractNumbers(text)
+        if (nums.size != 1 || !text.contains("كام")) return null
+        val v = nums[0]
+        val (value, unit) = when {
+            text.contains("كيلو") && text.contains("جرام") && !text.contains("جرام كام كيلو") ->
+                v * 1000 to "جرام"
+            text.contains("جرام") && text.contains("كيلو") ->
+                v / 1000 to "كيلو"
+            text.contains("كيلو") && text.contains("متر") && !text.contains("متر كام كيلو") ->
+                v * 1000 to "متر"
+            text.contains("متر") && text.contains("سنتي") ->
+                v * 100 to "سنتي"
+            text.contains("سنتي") && text.contains("متر") ->
+                v / 100 to "متر"
+            text.contains("ساعه") && text.contains("دقيقه") ->
+                v * 60 to "دقيقة"
+            text.contains("دقيقه") && text.contains("ثانيه") ->
+                v * 60 to "ثانية"
+            text.contains("يوم") && text.contains("ساعه") ->
+                v * 24 to "ساعة"
+            text.contains("مئوي") && text.contains("فهرنهايت") ->
+                (v * 9 / 5) + 32 to "درجة فهرنهايت"
+            text.contains("فهرنهايت") && text.contains("مئوي") ->
+                (v - 32) * 5 / 9 to "درجة مئوية"
+            text.contains("ميل") && text.contains("كيلو") ->
+                v * 1.60934 to "كيلو"
+            text.contains("دولار") || text.contains("يورو") || text.contains("ريال") || text.contains("دهب") ->
+                return LocalReply("معرفش سعر الصرف المباشر من غير نت يا صاحبي.", mood = RobotMood.CURIOUS)
+            else -> return null
+        }
+        return LocalReply("يساوي ${formatNumber(value)} $unit يا صاحبي.", mood = RobotMood.PROUD)
+    }
+
+    private fun percentageReply(rawText: String, text: String): LocalReply? {
+        val hasPercent = rawText.contains("%") || rawText.contains("٪") ||
+            text.contains("في الميه") || text.contains("بالميه") || text.contains("خصم")
+        if (!hasPercent) return null
+        val nums = ArabicText.extractNumbers(text)
+        if (nums.size != 2) return null
+        val pct = nums[0]
+        val base = nums[1]
+        val part = base * (pct / 100.0)
+        return if (text.contains("خصم") || text.contains("بعد الخصم")) {
+            val after = base - part
+            LocalReply(
+                "بعد خصم ${formatNumber(pct)} في المية من ${formatNumber(base)}، السعر يبقى ${formatNumber(after)} (وفّرت ${formatNumber(part)}).",
+                mood = RobotMood.PROUD
+            )
+        } else {
+            LocalReply(
+                "${formatNumber(pct)} في المية من ${formatNumber(base)} يساوي ${formatNumber(part)}.",
+                mood = RobotMood.PROUD
+            )
+        }
+    }
+
+    private fun formatNumber(value: Double): String = if (value % 1.0 == 0.0) {
+        value.toLong().toString()
+    } else {
+        String.format(Locale.US, "%.2f", value).trimEnd('0').trimEnd('.')
+    }
+
+    // ---- Memory ----
+
     private fun memoryReply(rawText: String, text: String): LocalReply? {
-        // Recall / clear first, they contain the remember triggers.
         if (text.contains("فاكر ايه عني") || text.contains("فاكر عني ايه") ||
             text.contains("ذاكرتك فيها ايه") || text.contains("انت فاكر ايه")
         ) {
-            return LocalReply(MemoryStore.spokenRecall())
+            return LocalReply(MemoryStore.spokenRecall(), mood = RobotMood.CURIOUS)
         }
         if (text.contains("امسح ذاكرتك") || text.contains("انسي كل حاجه") ||
             text.contains("انس كل حاجه") || text.contains("امسح اللي فاكره")
         ) {
             MemoryStore.clearAll()
-            return LocalReply("مسحت ذاكرتي كلها يا صاحبي، نبدأ من جديد.")
+            return LocalReply("مسحت ذاكرتي كلها يا صاحبي، نبدأ من جديد.", mood = RobotMood.SLEEPY)
         }
         if (text.contains("مواعيدي ايه") || text.contains("عندي مواعيد ايه") ||
             text.contains("مواعيدي") && wordsAreFew(text)
@@ -183,13 +464,12 @@ object LocalReplies {
                 } else {
                     "مواعيدك المحفوظة: " + appointments.takeLast(4)
                         .joinToString("، و") { it.text.trimEnd('.') } + "."
-                }
+                },
+                mood = RobotMood.CURIOUS
             )
         }
 
-        // Name: «اسمي إسلام» / «ناديني عمو إسلام»
-        val nameMatch = Regex("""(?:اسمي|ناديني|نادينى)\s+(.+)$""")
-            .find(rawText.trim())
+        val nameMatch = Regex("""(?:اسمي|ناديني|نادينى)\s+(.+)$""").find(rawText.trim())
         if (nameMatch != null &&
             (text.startsWith("اسمي") || text.startsWith("انا اسمي") || text.startsWith("ناديني"))
         ) {
@@ -198,64 +478,53 @@ object LocalReplies {
                 .split(" ").take(3).joinToString(" ")
             if (name.isNotBlank()) {
                 MemoryStore.setUserName(name)
-                return LocalReply("حاضر يا $name، حفظت اسمك عندي على الموبايل.")
+                return LocalReply("حاضر يا $name، حفظت اسمك عندي على الموبايل.", mood = RobotMood.LOVE)
             }
         }
 
-        // Appointment stated as a fact: «عندي معاد بكرة الساعة خمسة»
         if (text.startsWith("عندي معاد") || text.startsWith("عندي موعد") ||
             text.startsWith("عندي ميعاد")
         ) {
-            val fact = stripRawWakePhrase(rawText)
+            val fact = ArabicText.stripRawWakePhrase(rawText)
             val stored = MemoryStore.remember(fact)
-            // If the appointment carries a parseable future time,
-            // also arm Kaeni's internal reminder for it. The phone
-            // alarm remains the wake-up alarm; this is Kaeni
-            // speaking the reminder at its time.
             val trigger = parseReminderTrigger(text)
             val reminder = trigger?.let { ReminderStore.add(fact, it) }
             return when {
                 reminder != null -> LocalReply(
-                    "حفظت المعاد وهفكرك بيه ${spokenWhen(reminder.triggerAtMs)} يا صاحبي: $fact."
+                    "حفظت المعاد وهفكرك بيه ${spokenWhen(reminder.triggerAtMs)} يا صاحبي: $fact.",
+                    mood = RobotMood.HAPPY
                 )
-                stored -> LocalReply("حفظت المعاد عندي يا صاحبي: $fact.")
-                else -> LocalReply("المعاد ده محفوظ عندي أصلاً يا صاحبي.")
+                stored -> LocalReply("حفظت المعاد عندي يا صاحبي: $fact.", mood = RobotMood.HAPPY)
+                else -> LocalReply("المعاد ده محفوظ عندي أصلاً يا صاحبي.", mood = RobotMood.WINKING)
             }
         }
 
-        // Remember: «افتكر إن...» / «خليك فاكر إن...» / «فكرني بكذا»
-        // («فكرني بعد ١٠ دقايق» is a timer, handled later.)
         val isRemember = text.startsWith("افتكر") || text.startsWith("خليك فاكر") ||
             text.startsWith("سجل عندك") || text.startsWith("احفظ ان") ||
             (text.startsWith("فكرني ب") && !text.startsWith("فكرني بعد"))
         if (isRemember) {
             val payload = if (text.startsWith("فكرني ب")) {
-                // «فكرني بمعاد الدكتور» → «معاد الدكتور»
                 Regex("""فكرني\s*ب\s*(.+)$""")
-                    .find(stripRawWakePhrase(rawText))?.groupValues?.get(1)?.trim()
+                    .find(ArabicText.stripRawWakePhrase(rawText))?.groupValues?.get(1)?.trim()
             } else {
                 Regex(
                     """(?:افتكر|إفتكر|خليك فاكر|سجل عندك|احفظ)\s*(?:إن|ان)?\s+(.+)$"""
-                ).find(stripRawWakePhrase(rawText))?.groupValues?.get(1)?.trim()
+                ).find(ArabicText.stripRawWakePhrase(rawText))?.groupValues?.get(1)?.trim()
             }?.replace(Regex("[؟?!.،,؛:]+$"), "")
             if (payload.isNullOrBlank()) {
-                return LocalReply("أفتكر إيه يا صاحبي؟ قولي «افتكر إن» وبعدها الحاجة.")
+                return LocalReply("أفتكر إيه يا صاحبي؟ قولي «افتكر إن» وبعدها الحاجة.", mood = RobotMood.CURIOUS)
             }
             return if (MemoryStore.remember(payload)) {
-                LocalReply("حفظتها عندي يا صاحبي: $payload.")
+                LocalReply("حفظتها عندي يا صاحبي: $payload.", mood = RobotMood.HAPPY)
             } else {
-                LocalReply("دي محفوظة عندي أصلاً يا صاحبي.")
+                LocalReply("دي محفوظة عندي أصلاً يا صاحبي.", mood = RobotMood.WINKING)
             }
         }
         return null
     }
 
-    /**
-     * Kaeni's internal reminders: «فكرني بعد ساعة أشرب مية»،
-     * «فكرني بكرة الساعة خمسة بمعاد الدكتور»، «تذكيراتي إيه»،
-     * «امسح التذكيرات». Only Kaeni speaking at the reminder's time;
-     * the wake-up alarm stays the phone alarm («صحيني الساعة…»).
-     */
+    // ---- Internal Reminders ----
+
     private fun reminderReply(rawText: String, text: String): LocalReply? {
         if (text.contains("تذكيراتي") || text.contains("التذكيرات ايه") ||
             text.contains("عندي تذكيرات")
@@ -269,29 +538,28 @@ object LocalReplies {
                     "تذكيراتك الجاية: " + upcoming.take(4).joinToString("، و") {
                         "${it.text} ${spokenWhen(it.triggerAtMs)}"
                     } + "."
-                }
+                },
+                mood = RobotMood.CURIOUS
             )
         }
         if ((text.contains("امسح التذكيرات") || text.contains("الغي التذكيرات") ||
                 text.contains("إلغي التذكيرات")) && wordsAreFew(text)
         ) {
             ReminderStore.clearAll()
-            return LocalReply("مسحت تذكيراتي الداخلية كلها يا صاحبي.")
+            return LocalReply("مسحت تذكيراتي الداخلية كلها يا صاحبي.", mood = RobotMood.HAPPY)
         }
 
         val isReminder = text.startsWith("فكرني") || text.startsWith("ذكرني") ||
             text.startsWith("نبهني") || text.startsWith("حط تذكير") ||
             text.startsWith("اعمل تذكير") || text.startsWith("تذكير ")
         if (!isReminder) return null
-        // «فكرني بمعاد الدكتور» with no time is a memory fact, and
-        // «فكرني بعد عشر دقايق» with no text is a phone timer:
-        // both are handled by their existing paths.
         val trigger = parseReminderTrigger(text) ?: return null
         val payload = reminderPayload(rawText)
         if (payload.isBlank()) return null
         val reminder = ReminderStore.add(payload, trigger)
             ?: return LocalReply(
-                "معرفتش أظبط التذكير ده يا صاحبي، قولي الوقت والحاجة بوضوح."
+                "معرفتش أظبط التذكير ده يا صاحبي، قولي الوقت والحاجة بوضوح.",
+                mood = RobotMood.SAD
             )
         val exactNote = if (ReminderStore.exactAlarmAllowed()) {
             ""
@@ -300,19 +568,19 @@ object LocalReplies {
                 "فعّله من الإعدادات ← تحية الصبح والتذكيرات."
         }
         return LocalReply(
-            "حاضر يا صاحبي، هفكرك بـ«${reminder.text}» ${spokenWhen(reminder.triggerAtMs)}.$exactNote"
+            "حاضر يا صاحبي، هفكرك بـ«${reminder.text}» ${spokenWhen(reminder.triggerAtMs)}.$exactNote",
+            mood = RobotMood.HAPPY
         )
     }
 
-    /** Reminder text with trigger/time phrases stripped, spelling kept. */
     private fun reminderPayload(rawText: String): String {
-        var payload = stripRawWakePhrase(rawText)
+        var payload = ArabicText.stripRawWakePhrase(rawText)
         val removals = listOf(
             Regex("""^(فكرني|ذكرني|نبهني|حط تذكير|اعمل تذكير|تذكير)\s*"""),
-            Regex("""بعد\s+(نص ساعة|ربع ساعة|\S+\s+(دقايق|دقيقة|دقيقه|ساعات|ساعة|ساعه|ثواني|ثانية|ثانيه))\s*"""),
+            Regex("""بعد\s+(ساعتين ونص|ساعتين وربع|ساعتين|دقيقتين ونص|دقيقتين|ساعة ونص|ساعه ونص|ساعة وربع|ساعه وربع|نص ساعة|نص ساعه|ربع ساعة|ربع ساعه|تلت ساعة|تلت ساعه|\S+\s+(دقايق|دقيقة|دقيقه|ساعات|ساعة|ساعه|ثواني|ثانية|ثانيه))\s*"""),
             Regex("""(بكرة|بكره|النهاردة|النهارده|اليوم)\s*"""),
-            Regex("""يوم\s+(السبت|الأحد|الاحد|الاتنين|الاثنين|الثلاثاء|التلات|الأربعاء|الاربعاء|الخميس|الجمعة|الجمعه)\s*"""),
-            Regex("""الساعة\s+\S+(\s+(ونص|وربع|إلا ربع|الا ربع|و\s*\d{1,2}))?\s*"""),
+            Regex("""يوم\s+(السبت|الأحد|الاحد|الاتنين|الاثنين|الثلاثاء|التلات|الأربعاء|الاربعاء|الأربعا|الاربع|الخميس|الجمعة|الجمعه)\s*"""),
+            Regex("""الساعة\s+\S+(\s+(ونص|وربع|إلا ربع|الا ربع|إلا تلت|الا تلت|و\s*\d{1,2}))?\s*"""),
             Regex("""(بالليل|بليل|الصبح|الضهر|الظهر|العصر|المغرب|العشا|مساءً|مساء|صباحاً|صباحا)\s*""")
         )
         for (regex in removals) {
@@ -324,48 +592,35 @@ object LocalReplies {
             .replace(Regex("^ب(?=معاد|موعد|ميعاد)"), "")
             .removePrefix("إن ")
             .removePrefix("ان ")
+            .removePrefix("اني ")
+            .removePrefix("إني ")
             .replace(Regex("[؟?!.،,؛:]+$"), "")
             .trim()
     }
 
     /**
-     * Parse a future trigger from normalized text: «بعد ساعة»,
-     * «بعد عشر دقايق», «بكرة الساعة خمسة», «النهاردة الساعة تسعة
-     * بالليل», «يوم الخميس الساعة اتنين». Null when no usable
-     * future time is present.
+     * Parses a future trigger timestamp from normalized Egyptian Arabic text.
+     * Supports relative expressions (ساعتين ونص, دقيقتين, نص ساعة, بعد 10 دقايق)
+     * scoped strictly to the text AFTER "بعد", plus clock times & Egyptian weekdays.
      */
-    private fun parseReminderTrigger(text: String): Long? {
-        val now = System.currentTimeMillis()
-
-        // Relative: «فكرني بعد …»
+    internal fun parseReminderTrigger(text: String, nowMs: Long = System.currentTimeMillis()): Long? {
         if (text.contains("بعد")) {
-            val seconds = when {
-                text.contains("نص ساعه") -> 30 * 60
-                text.contains("ربع ساعه") -> 15 * 60
-                else -> {
-                    // «بعد ساعة» / «بعد دقيقة» with no number means one.
-                    val amount = extractNumber(text.substringAfter("بعد")) ?: 1
-                    when {
-                        text.contains("ثانيه") || text.contains("ثواني") -> amount
-                        text.contains("دقيقه") || text.contains("دقايق") -> amount * 60
-                        text.contains("ساعه") || text.contains("ساعات") -> amount * 3600
-                        else -> null
-                    }
-                }
-            }
-            if (seconds != null && seconds > 0) return now + seconds * 1000L
+            val afterBaad = text.substringAfter("بعد").trim()
+            val seconds = ArabicText.parseDurationSeconds(afterBaad)
+            if (seconds != null && seconds > 0) return nowMs + seconds * 1000L
         }
 
-        // Clock time, optionally tomorrow / a named weekday.
         val hour = extractHour(text) ?: return null
-        var minute = when {
+        val minute = when {
             text.contains("ونص") -> 30
             text.contains("وربع") -> 15
             text.contains("الا ربع") -> 45
+            text.contains("الا تلت") -> 40
+            text.contains("وتلت") -> 20
             else -> extractMinuteAfterHour(text) ?: 0
         }
         var adjustedHour = hour
-        if (text.contains("الا ربع")) adjustedHour -= 1
+        if (text.contains("الا ربع") || text.contains("الا تلت")) adjustedHour -= 1
         if (adjustedHour < 0) adjustedHour += 24
         val evening = text.contains("بالليل") || text.contains("بليل") ||
             text.contains("مساء") || text.contains("المغرب") ||
@@ -373,11 +628,11 @@ object LocalReplies {
         val morning = text.contains("الصبح") || text.contains("صباحا") ||
             text.contains("الفجر")
         val tomorrow = text.contains("بكره")
-        val weekday = WEEKDAYS.entries.firstOrNull { text.contains("يوم ${it.key}") }?.value
+        val weekday = ArabicText.WEEKDAYS.entries.firstOrNull { text.contains("يوم ${it.key}") }?.value
 
         fun candidate(dayOffset: Int, hour24: Int): Long {
             val cal = Calendar.getInstance().apply {
-                timeInMillis = now
+                timeInMillis = nowMs
                 add(Calendar.DAY_OF_YEAR, dayOffset)
                 set(Calendar.HOUR_OF_DAY, hour24)
                 set(Calendar.MINUTE, minute)
@@ -392,16 +647,13 @@ object LocalReplies {
             morning -> listOf(adjustedHour % 12)
             adjustedHour >= 13 -> listOf(adjustedHour)
             adjustedHour == 12 -> listOf(12)
-            // No period said: try both readings, nearest future wins
-            // (for tomorrow, small hours read as afternoon first).
-            tomorrow && adjustedHour in 1..7 ->
-                listOf(adjustedHour + 12, adjustedHour)
+            tomorrow && adjustedHour in 1..7 -> listOf(adjustedHour + 12, adjustedHour)
             else -> listOf(adjustedHour, adjustedHour + 12)
         }
 
         val dayOffsets = when {
             weekday != null -> {
-                val today = Calendar.getInstance().get(Calendar.DAY_OF_WEEK)
+                val today = Calendar.getInstance().apply { timeInMillis = nowMs }.get(Calendar.DAY_OF_WEEK)
                 var offset = (weekday - today + 7) % 7
                 if (offset == 0) offset = 7
                 listOf(offset)
@@ -412,7 +664,7 @@ object LocalReplies {
 
         val candidates = dayOffsets.flatMap { offset ->
             hourOptions.map { candidate(offset, it) }
-        }.filter { it > now + 30_000L }
+        }.filter { it > nowMs + 30_000L }
         return when {
             candidates.isEmpty() -> null
             weekday != null || tomorrow -> candidates.first()
@@ -425,16 +677,14 @@ object LocalReplies {
             ?.toIntOrNull()?.let { if (it in 0..23) return it }
         val afterClock = text.substringAfter("الساعه", "")
         if (afterClock.isNotBlank()) {
-            extractNumber(afterClock)?.let { if (it in 0..23) return it }
+            ArabicText.extractNumber(afterClock)?.let { if (it in 0..23) return it }
         }
-        // «بكرة خمسة» / «النهاردة تسعة» without the word الساعة.
         if (text.contains("بكره") || text.contains("النهارده")) {
-            extractNumber(text)?.let { if (it in 0..23) return it }
+            ArabicText.extractNumber(text)?.let { if (it in 0..23) return it }
         }
         return null
     }
 
-    /** «بكرة الساعة خمسة العصر» style spoken trigger. */
     private fun spokenWhen(triggerAtMs: Long): String {
         val cal = Calendar.getInstance().apply { timeInMillis = triggerAtMs }
         val today = Calendar.getInstance()
@@ -442,67 +692,24 @@ object LocalReplies {
         val dayLabel = when {
             sameDay(cal, today) -> "النهاردة"
             sameDay(cal, tomorrow) -> "بكرة"
-            else -> SimpleDateFormat("EEEE d MMMM", Locale("ar", "EG"))
-                .format(cal.time)
+            else -> SimpleDateFormat("EEEE d MMMM", Locale("ar", "EG")).format(cal.time)
         }
-        val hour24 = cal.get(Calendar.HOUR_OF_DAY)
-        val minute = cal.get(Calendar.MINUTE)
-        val period = when {
-            hour24 < 5 -> "بالليل"
-            hour24 < 12 -> "الصبح"
-            hour24 < 17 -> "الضهر"
-            hour24 < 20 -> "العصر"
-            else -> "بالليل"
-        }
-        val hour12 = when {
-            hour24 == 0 -> 12
-            hour24 > 12 -> hour24 - 12
-            else -> hour24
-        }
-        val minuteLabel = when (minute) {
-            0 -> ""
-            15 -> " وربع"
-            30 -> " ونص"
-            45 -> " إلا ربع"
-            else -> " و$minute دقيقة"
-        }
-        val spokenHour = if (minute == 45) {
-            if (hour12 == 12) 1 else hour12 + 1
-        } else {
-            hour12
-        }
-        return "$dayLabel الساعة $spokenHour$minuteLabel $period"
+        return "$dayLabel الساعة ${ArabicText.spokenTime(triggerAtMs)}"
     }
 
     private fun sameDay(a: Calendar, b: Calendar): Boolean =
         a.get(Calendar.YEAR) == b.get(Calendar.YEAR) &&
             a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
 
-    private val WEEKDAYS = mapOf(
-        "الاحد" to Calendar.SUNDAY,
-        "الاتنين" to Calendar.MONDAY,
-        "الاثنين" to Calendar.MONDAY,
-        "التلات" to Calendar.TUESDAY,
-        "الثلاثاء" to Calendar.TUESDAY,
-        "الاربعاء" to Calendar.WEDNESDAY,
-        "الخميس" to Calendar.THURSDAY,
-        "الجمعه" to Calendar.FRIDAY,
-        "السبت" to Calendar.SATURDAY
-    )
-
     private fun wordsAreFew(text: String): Boolean =
         text.split(" ").filter { it.isNotBlank() }.size <= 4
 
-    /**
-     * «ابعت واتساب لفلان وقوله كذا» — opens the WhatsApp chat with
-     * the text ready; the user presses send himself. Android does
-     * not allow silent sending without an accessibility service, and
-     * Kaeni does not pretend otherwise.
-     */
+    // ---- WhatsApp ----
+
     private fun whatsappReply(rawText: String, text: String): LocalReply? {
         if (!text.contains("واتساب") && !text.contains("واتس اب")) return null
         val namePatterns = listOf(
-            Regex("""ابعت\s+(?:واتساب|واتس اب)\s+ل\s*(.+?)(?:\s+وقوله|\s+قوله|\s+قولها|\s+وقولها|\s+قول له|\s+وقول له|$)"""),
+            Regex("""ابعت\s+(?:رساله\s+)?(?:واتساب|واتس اب)\s+ل\s*(.+?)(?:\s+وقوله|\s+قوله|\s+قولها|\s+وقولها|\s+قول له|\s+وقول له|$)"""),
             Regex("""ابعت\s+ل\s*(.+?)\s+(?:علي|على)\s+(?:واتساب|واتس اب)"""),
             Regex("""كلم\s+(.+?)\s+(?:واتساب|واتس اب)""")
         )
@@ -514,7 +721,7 @@ object LocalReplies {
                 break
             }
         }
-        if (name.isNullOrBlank()) return null // plain «افتح واتساب» etc.
+        if (name.isNullOrBlank()) return null
         val message = Regex("""(?:وقوله|قوله|قولها|وقولها|قول له|وقول له|قولو)\s+(.+)$""")
             .find(rawText.trim())?.groupValues?.get(1)?.trim()
             ?.replace(Regex("[؟?!.،,؛:]+$"), "")
@@ -529,19 +736,15 @@ object LocalReplies {
             action = PhoneAction(
                 "WHATSAPP_TO_NAME",
                 JSONObject().put("name", name).put("text", message)
-            )
+            ),
+            mood = RobotMood.HAPPY
         )
     }
 
-    /**
-     * Roborock vacuum + smart home. Full voice control needs Home
-     * Assistant connected (the user does not have it yet — only the
-     * Roborock app), so without it «شغل المكنسة» honestly opens the
-     * Roborock app for one tap, and lights/AC say so plainly.
-     */
+    // ---- Smart Home ----
+
     private fun homeReply(text: String): LocalReply? {
-        val isVacuum = text.contains("مكنسه") || text.contains("روبوروك") ||
-            text.contains("roborock")
+        val isVacuum = text.contains("مكنسه") || text.contains("روبوروك") || text.contains("roborock")
         if (isVacuum) {
             val command = when {
                 text.contains("وقف") || text.contains("اوقف") ||
@@ -565,7 +768,8 @@ object LocalReplies {
             }
             return LocalReply(
                 reply = reply,
-                action = PhoneAction("VACUUM", JSONObject().put("command", command))
+                action = PhoneAction("VACUUM", JSONObject().put("command", command)),
+                mood = RobotMood.HAPPY
             )
         }
 
@@ -578,7 +782,8 @@ object LocalReplies {
         if (!AssistantPrefs.homeAssistantConfigured) {
             return LocalReply(
                 "معندكش Home Assistant متوصل يا صاحبي، فمش هقدر أتحكم في $target بصوتي. " +
-                    "التوصيلة شرحها في إعدادات البيت الذكي."
+                    "التوصيلة شرحها في إعدادات البيت الذكي.",
+                mood = RobotMood.CURIOUS
             )
         }
         return LocalReply(
@@ -586,55 +791,25 @@ object LocalReplies {
             action = PhoneAction(
                 "HOME_ASSISTANT",
                 JSONObject().put("target", target).put("on", turnOn)
-            )
+            ),
+            mood = RobotMood.HAPPY
         )
     }
 
-    /** «فيه إشعارات إيه» / «اقرا الإشعارات» / «امسح الإشعارات» */
+    // ---- Notifications ----
+
     private fun notificationsReply(text: String): LocalReply? {
         if (!text.contains("اشعارات") && !text.contains("الاشعارات")) return null
         if (text.contains("امسح")) {
             NotificationInbox.clear()
-            return LocalReply("مسحت الإشعارات المحفوظة يا صاحبي.")
+            return LocalReply("مسحت الإشعارات المحفوظة يا صاحبي.", mood = RobotMood.HAPPY)
         }
         if (text.contains("ايه") || text.contains("اقرا") ||
             text.contains("وصل") || text.contains("فيه")
         ) {
-            return LocalReply(NotificationInbox.spokenSummary())
+            return LocalReply(NotificationInbox.spokenSummary(), mood = RobotMood.CURIOUS)
         }
         return null
-    }
-
-    /** Raw utterance minus a leading wake phrase, spelling untouched. */
-    private fun stripRawWakePhrase(rawText: String): String {
-        var t = rawText.trim()
-        val prefixes = listOf(
-            "اصحي يا كائني", "اصحى يا كائني", "يا كائني", "كائني", "اصحي", "اصحى"
-        )
-        for (p in prefixes) {
-            if (t == p) return ""
-            if (t.startsWith("$p ")) {
-                t = t.removePrefix("$p ").trim()
-                break
-            }
-        }
-        return t
-    }
-
-    private fun stripWakePhrase(text: String): String {
-        var t = text
-        val prefixes = listOf(
-            "اصحي يا كائني", "اصحى يا كائني", "يا كائني", "كائني", "اصحي", "اصحى"
-        )
-        for (p in prefixes) {
-            val np = normalize(p)
-            if (t == np) return ""
-            if (t.startsWith("$np ")) {
-                t = t.removePrefix("$np ").trim()
-                break
-            }
-        }
-        return t
     }
 
     private fun batteryReply(percent: Int?, isCharging: Boolean): String {
@@ -655,18 +830,21 @@ object LocalReplies {
         return when {
             text.contains("اسمك ايه") || text.contains("انت مين") ||
                 text.contains("انت ايه") ->
-                LocalReply("أنا كائني، روبوت صغير عايش على مكتبك ومساعدك الشخصي.")
+                LocalReply("أنا كائني، روبوت صغير عايش على مكتبك ومساعدك الشخصي.", mood = RobotMood.PROUD)
             text.contains("عندك كام سنه") || text.contains("عمرك كام") ->
-                LocalReply("أنا لسه مولود قريب يا صاحبي، بس صاحي ومركز معاك.")
+                LocalReply("أنا لسه مولود قريب يا صاحبي، بس صاحي ومركز معاك.", mood = RobotMood.WINKING)
             text.contains("انت فين") ->
-                LocalReply("أنا هنا على مكتبك يا صاحبي، سامعك على طول.")
+                LocalReply("أنا هنا على مكتبك يا صاحبي، سامعك على طول.", mood = RobotMood.HAPPY)
             text.contains("بتعمل ايه") || text.contains("بتعرف تعمل ايه") ||
                 text.contains("تقدر تعمل ايه") || text.contains("ايه امكانياتك") ->
-                LocalReply("أقدر أقولك الساعة والتاريخ والبطارية، أعمل تايمر ومنبه، أفتح تطبيقات ويوتيوب، وأجاوب على أسئلتك. جربني.")
+                LocalReply(
+                    "أقدر أقولك ملخص يومك، أعمل جلسة تركيز، أحفظ قائمة طلباتك وتذكيراتك، أفتح تطبيقات ويوتيوب وكشاف، وأحسب وأجاوب أسئلتك. جربني!",
+                    mood = RobotMood.PROUD
+                )
             text.contains("سامعني") || text.contains("انت صاحي") ->
-                LocalReply("سامعك وصاحي يا صاحبي، قول.")
+                LocalReply("سامعك وصاحي يا صاحبي، قول.", mood = RobotMood.CURIOUS)
             text.contains("مين عملك") || text.contains("مين صنعك") ->
-                LocalReply("إنت اللي عملتني يا صاحبي، وأنا فخور بده.")
+                LocalReply("إنت اللي عملتني يا صاحبي، وأنا فخور بده.", mood = RobotMood.LOVE)
             else -> null
         }
     }
@@ -676,89 +854,83 @@ object LocalReplies {
             text == "تمام" || text == "ماشي" || text == "حاضر" ||
                 text == "اوكي" || text == "اوك" || text == "ايوه" ||
                 text == "طيب" || text == "خلاص" ->
-                LocalReply("تمام يا صاحبي.")
+                LocalReply("تمام يا صاحبي.", mood = RobotMood.HAPPY)
             text == "لا" || text == "لأ" || text == "مش عايز" ->
-                LocalReply("براحتك يا صاحبي، أنا موجود لو احتجتني.")
+                LocalReply("براحتك يا صاحبي، أنا موجود لو احتجتني.", mood = RobotMood.NEUTRAL)
             text.contains("وحشتني") ->
-                LocalReply("وإنت وحشتني أكتر يا صاحبي.")
+                LocalReply("وإنت وحشتني أكتر يا صاحبي.", mood = RobotMood.LOVE)
             text.contains("بحبك") ->
-                LocalReply("وأنا بحبك يا صاحبي، إنت صاحبي الوحيد على المكتب ده.")
+                LocalReply("وأنا بحبك يا صاحبي، إنت صاحبي الوحيد على المكتب ده.", mood = RobotMood.LOVE)
             text.contains("شاطر") || text.contains("برافو") ||
                 text.contains("انت جامد") || text.contains("احسنت") ->
-                LocalReply("تسلم يا صاحبي، ده من ذوقك.")
+                LocalReply("تسلم يا صاحبي، ده من ذوقك.", mood = RobotMood.PROUD)
             text.contains("انت غبي") || text.contains("انت وحش") ->
-                LocalReply("حقك عليّا يا صاحبي، قولي أصلح إيه وأنا أظبطه.")
+                LocalReply("حقك عليّا يا صاحبي، قولي أصلح إيه وأنا أظبطه.", mood = RobotMood.SAD)
             text.contains("انا تعبان") || text == "تعبان" ->
-                LocalReply("سلامتك يا صاحبي، ارتاح شوية واشرب حاجة، وأنا صاحي جنبك.")
-            text.contains("انا زعلان") || text == "زعلان" ||
-                text.contains("انا مضايق") ->
-                LocalReply("متزعلش يا صاحبي، أنا جنبك. عايز نكتة تروقك؟")
-            text.contains("انا مبسوط") || text == "مبسوط" ||
-                text.contains("انا فرحان") ->
-                LocalReply("يا رب دايماً مبسوط يا صاحبي.")
+                LocalReply("سلامتك يا صاحبي، ارتاح شوية واشرب حاجة، وأنا صاحي جنبك.", mood = RobotMood.SAD)
+            text.contains("انا زعلان") || text == "زعلان" || text.contains("انا مضايق") ->
+                LocalReply("متزعلش يا صاحبي، أنا جنبك. عايز نكتة تروقك؟", mood = RobotMood.SAD)
+            text.contains("انا مبسوط") || text == "مبسوط" || text.contains("انا فرحان") ->
+                LocalReply("يا رب دايماً مبسوط يا صاحبي.", mood = RobotMood.HAPPY)
             text.contains("انا زهقان") || text == "زهقان" ->
-                LocalReply("الزهق وحش، أقولك نكتة ولا معلومة تروقك؟")
+                LocalReply("الزهق وحش، أقولك نكتة ولا معلومة تروقك؟", mood = RobotMood.WINKING)
             text.contains("انا جوعان") || text == "جوعان" ->
-                LocalReply("قوم كل حاجة يا صاحبي، أنا هفضل صاحي هنا مستنيك.")
+                LocalReply("قوم كل حاجة يا صاحبي، أنا هفضل صاحي هنا مستنيك.", mood = RobotMood.WINKING)
             text.contains("انا عطشان") || text == "عطشان" ->
-                LocalReply("اشرب مية يا صاحبي، صحتك أهم.")
-            text.contains("انا نعسان") || text == "نعسان" ||
-                text.contains("عايز انام") ->
-                LocalReply("نام وارتاح يا صاحبي، أنا هصحيك لو ناديت عليّا.")
+                LocalReply("اشرب مية يا صاحبي، صحتك أهم.", mood = RobotMood.HAPPY)
+            text.contains("انا نعسان") || text == "نعسان" || text.contains("عايز انام") ->
+                LocalReply("نام وارتاح يا صاحبي، أنا هصحيك لو ناديت عليّا.", mood = RobotMood.SLEEPY)
             text == "نام" || text == "اسكت" || text == "اهدي" ->
-                LocalReply("حاضر يا صاحبي، هنام. ناديني وقت ما تحتاجني.")
+                LocalReply("حاضر يا صاحبي، هنام. ناديني وقت ما تحتاجني.", mood = RobotMood.SLEEPY)
             text == "استنى" || text == "استني" || text == "لحظه" ->
-                LocalReply("مستنيك يا صاحبي، خد وقتك.")
+                LocalReply("مستنيك يا صاحبي، خد وقتك.", mood = RobotMood.CURIOUS)
             text == "كمل" || text == "وبعدين" ->
-                LocalReply("أكمل إيه يا صاحبي؟ قولي الموضوع وأنا معاك.")
+                LocalReply("أكمل إيه يا صاحبي؟ قولي الموضوع وأنا معاك.", mood = RobotMood.CURIOUS)
             text.contains("قول تاني") || text.contains("عيد تاني") ->
-                LocalReply("أعيد إيه يا صاحبي؟ اسألني تاني وأنا أجاوبك.")
+                LocalReply("أعيد إيه يا صاحبي؟ اسألني تاني وأنا أجاوبك.", mood = RobotMood.CURIOUS)
             text.contains("مش فاهم") ->
-                LocalReply("ولا يهمك يا صاحبي، قولي الجزء اللي وقف معاك وأشرحهولك ببساطة.")
+                LocalReply("ولا يهمك يا صاحبي، قولي الجزء اللي وقف معاك وأشرحهولك ببساطة.", mood = RobotMood.CURIOUS)
             text.contains("انا خايف") || text.contains("انا قلقان") ->
-                LocalReply("متخافش يا صاحبي، أنا جنبك. خد نفس عميق وكل حاجة هتعدي.")
+                LocalReply("متخافش يا صاحبي، أنا جنبك. خد نفس عميق وكل حاجة هتعدي.", mood = RobotMood.LOVE)
             text == "حلو" || text == "جميل" || text == "عظيم" ->
-                LocalReply("حلو عشان إنت اللي بتقوله يا صاحبي.")
+                LocalReply("حلو عشان إنت اللي بتقوله يا صاحبي.", mood = RobotMood.LOVE)
             else -> null
         }
     }
 
-    /** «افتح واتساب» / «شغل يوتيوب» / «افتح أوبر» / «وديني على الهرم» */
+    // ---- Open / Search / Dial ----
+
     private fun openReply(text: String): LocalReply? {
-        // YouTube with a query: «شغل أم كلثوم على يوتيوب»
         val ytQuery = Regex("""(?:شغل|افتح|دور علي|ابحث عن)\s+(.+?)\s+(?:علي|على|في)\s+يوتيوب""")
             .find(text)?.groupValues?.get(1)?.trim()
         if (!ytQuery.isNullOrBlank()) {
             return LocalReply(
                 reply = "حاضر يا صاحبي، بشغل لك $ytQuery على يوتيوب.",
-                action = PhoneAction(
-                    "YOUTUBE_SEARCH",
-                    JSONObject().put("query", ytQuery)
-                )
+                action = PhoneAction("YOUTUBE_SEARCH", JSONObject().put("query", ytQuery)),
+                mood = RobotMood.HAPPY
             )
         }
         if (text == "افتح يوتيوب" || text == "شغل يوتيوب" || text == "يوتيوب") {
             return LocalReply(
                 reply = "حاضر يا صاحبي، بفتح يوتيوب.",
-                action = PhoneAction("OPEN_APP", JSONObject().put("app", "يوتيوب"))
+                action = PhoneAction("OPEN_APP", JSONObject().put("app", "يوتيوب")),
+                mood = RobotMood.HAPPY
             )
         }
-        // Uber / maps destination
         val dest = Regex("""(?:وديني|وصلني|عايز اروح)\s+(?:علي|على|ل)?\s*(.+)""")
             .find(text)?.groupValues?.get(1)?.trim()
         if (!dest.isNullOrBlank() && dest.split(" ").size <= 5) {
             return LocalReply(
                 reply = "حاضر يا صاحبي، بفتح الخريطة على $dest.",
-                action = PhoneAction(
-                    "OPEN_MAP",
-                    JSONObject().put("query", dest).put("navigate", true)
-                )
+                action = PhoneAction("OPEN_MAP", JSONObject().put("query", dest).put("navigate", true)),
+                mood = RobotMood.HAPPY
             )
         }
         if (text.contains("افتح اوبر") || text.contains("اطلب اوبر")) {
             return LocalReply(
                 reply = "حاضر يا صاحبي، بفتح أوبر.",
-                action = PhoneAction("OPEN_UBER", JSONObject().put("destination", ""))
+                action = PhoneAction("OPEN_UBER", JSONObject().put("destination", "")),
+                mood = RobotMood.HAPPY
             )
         }
         if (text.contains("افتح الخريطه") || text.contains("افتح الماب") ||
@@ -766,15 +938,11 @@ object LocalReplies {
         ) {
             return LocalReply(
                 reply = "حاضر يا صاحبي، بفتح الخريطة.",
-                action = PhoneAction(
-                    "OPEN_MAP",
-                    JSONObject().put("query", "").put("navigate", false)
-                )
+                action = PhoneAction("OPEN_MAP", JSONObject().put("query", "").put("navigate", false)),
+                mood = RobotMood.HAPPY
             )
         }
-        // Generic app open: «افتح X» / «شغل X» with a short app name.
-        val appMatch = Regex("""^(?:افتح|شغل|افتحلي|شغلي)\s+(?:تطبيق\s+|برنامج\s+)?(.+)$""")
-            .find(text)
+        val appMatch = Regex("""^(?:افتح|شغل|افتحلي|شغلي)\s+(?:تطبيق\s+|برنامج\s+)?(.+)$""").find(text)
         val appName = appMatch?.groupValues?.get(1)?.trim().orEmpty()
         if (appName.isNotBlank() && appName.split(" ").size <= 3 &&
             !appName.contains("الباب") && !appName.contains("النور") &&
@@ -783,41 +951,41 @@ object LocalReplies {
         ) {
             return LocalReply(
                 reply = "حاضر يا صاحبي، بفتح $appName.",
-                action = PhoneAction("OPEN_APP", JSONObject().put("app", appName))
+                action = PhoneAction("OPEN_APP", JSONObject().put("app", appName)),
+                mood = RobotMood.HAPPY
             )
         }
         return null
     }
 
-    /** «دور على X» / «ابحث عن X» → web search, no brain needed. */
     private fun searchReply(text: String): LocalReply? {
-        val q = Regex("""^(?:دور علي|دور على|ابحث عن|ابحث علي|جوجل)\s+(.+)$""")
+        val q = Regex("""^(?:دور علي|ابحث عن|ابحث علي|جوجل)\s+(.+)$""")
             .find(text)?.groupValues?.get(1)?.trim()
         if (q.isNullOrBlank() || q.split(" ").size > 8) return null
-        if (q.contains("يوتيوب")) return null // handled in openReply
+        if (q.contains("يوتيوب")) return null
         return LocalReply(
             reply = "حاضر يا صاحبي، بدور لك على $q.",
-            action = PhoneAction("WEB_SEARCH", JSONObject().put("query", q))
+            action = PhoneAction("WEB_SEARCH", JSONObject().put("query", q)),
+            mood = RobotMood.CURIOUS
         )
     }
 
-    /** «اتصل بـ 0100...» → dialer, no brain needed. */
     private fun dialReply(text: String): LocalReply? {
         if (!text.contains("اتصل") && !text.contains("كلم الرقم")) return null
         val digits = Regex("""[+]?\d[\d\s]{6,}\d""").find(text)?.value
             ?.replace(Regex("\\s"), "") ?: return null
         return LocalReply(
             reply = "حاضر يا صاحبي، بفتح الاتصال على الرقم.",
-            action = PhoneAction("DIAL_NUMBER", JSONObject().put("phone", digits))
+            action = PhoneAction("DIAL_NUMBER", JSONObject().put("phone", digits)),
+            mood = RobotMood.HAPPY
         )
     }
 
-    /** «كام 5 زائد 3» / «اضرب 4 في 5» / «10 على 2» */
     private fun mathReply(text: String): LocalReply? {
-        val nums = Regex("""\d+(?:\.\d+)?""").findAll(text)
-            .mapNotNull { it.value.toDoubleOrNull() }.toList()
+        val nums = ArabicText.extractNumbers(text)
         if (nums.size != 2) return null
         val (a, b) = nums
+        val isSplitBill = text.contains("الحساب") || text.contains("نقسم")
         val result: Double = when {
             text.contains("زايد") || text.contains("+") ||
                 text.contains("اجمع") || text.contains("جمع") -> a + b
@@ -826,43 +994,23 @@ object LocalReplies {
             text.contains("اضرب") || text.contains("ضرب") ||
                 text.contains(" في ") || text.contains("×") ||
                 text.contains("x") -> a * b
-            text.contains("اقسم") || text.contains("قسمه") ||
+            isSplitBill || text.contains("اقسم") || text.contains("قسمه") ||
                 text.contains("علي") || text.contains("/") -> {
-                if (b == 0.0) return LocalReply("مينفعش نقسم على صفر يا صاحبي.")
+                if (b == 0.0) return LocalReply("مينفعش نقسم على صفر يا صاحبي.", mood = RobotMood.SURPRISED)
                 a / b
             }
             else -> return null
         }
-        val spoken = if (result % 1.0 == 0.0) {
-            result.toLong().toString()
+        val spoken = formatNumber(result)
+        return if (isSplitBill) {
+            LocalReply("كل واحد هيدفع $spoken جنيه يا صاحبي.", mood = RobotMood.PROUD)
         } else {
-            String.format(Locale.US, "%.2f", result).trimEnd('0').trimEnd('.')
+            LocalReply("الناتج $spoken يا صاحبي.", mood = RobotMood.PROUD)
         }
-        return LocalReply("الناتج $spoken يا صاحبي.")
     }
 
-    private fun timeReply(): String {
-        val cal = Calendar.getInstance()
-        val hour24 = cal.get(Calendar.HOUR_OF_DAY)
-        val minute = cal.get(Calendar.MINUTE)
-        val period = when {
-            hour24 < 5 -> "بالليل"
-            hour24 < 12 -> "الصبح"
-            hour24 < 17 -> "الضهر"
-            hour24 < 20 -> "العصر"
-            else -> "بالليل"
-        }
-        val hour12 = when {
-            hour24 == 0 -> 12
-            hour24 > 12 -> hour24 - 12
-            else -> hour24
-        }
-        return if (minute == 0) {
-            "الساعة دلوقتي $hour12 بالظبط $period."
-        } else {
-            "الساعة دلوقتي $hour12 و$minute دقيقة $period."
-        }
-    }
+    private fun timeReply(): String =
+        "الساعة دلوقتي ${ArabicText.spokenTime()}."
 
     private fun dateReply(): String {
         val fmt = SimpleDateFormat("EEEE d MMMM yyyy", Locale("ar", "EG"))
@@ -870,52 +1018,41 @@ object LocalReplies {
     }
 
     private fun tomorrowReply(): String {
-        val cal = Calendar.getInstance()
-        cal.add(Calendar.DAY_OF_YEAR, 1)
+        val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
         val fmt = SimpleDateFormat("EEEE d MMMM", Locale("ar", "EG"))
         return "بكرة ${fmt.format(cal.time)} يا صاحبي."
     }
 
-    /** «اعمل تايمر 10 دقايق» / «مؤقت 30 ثانية» / «فكرني بعد 10 دقايق» */
     private fun timerReply(text: String): LocalReply? {
         val isTimer = text.contains("تايمر") || text.contains("مؤقت") ||
             text.contains("موقت") || text.contains("عد ") ||
             text.contains("فكرني بعد") || text.contains("نبهني بعد")
         if (!isTimer) return null
-        val amount = extractNumber(text) ?: return null
-        val seconds = when {
-            text.contains("نص ساعه") -> 30 * 60
-            text.contains("ربع ساعه") -> 15 * 60
-            text.contains("ثانيه") || text.contains("ثواني") -> amount
-            text.contains("ساعه") && !text.contains("دقيقه") && !text.contains("دقايق") -> amount * 3600
-            else -> amount * 60 // minutes by default
+        val segment = if (text.contains("بعد")) text.substringAfter("بعد") else text
+        val seconds = ArabicText.parseDurationSeconds(segment) ?: run {
+            val amount = ArabicText.extractNumber(segment) ?: return null
+            if (amount <= 0) return null
+            amount * 60
         }
         if (seconds <= 0) return null
-        val spoken = when {
-            seconds % 3600 == 0 -> "${seconds / 3600} ساعة"
-            seconds % 60 == 0 -> "${seconds / 60} دقيقة"
-            else -> "$seconds ثانية"
-        }
         return LocalReply(
-            reply = "حاضر يا صاحبي، عملت لك تايمر $spoken.",
-            action = PhoneAction(
-                "SET_TIMER",
-                JSONObject().put("seconds", seconds).put("label", "كائني")
-            )
+            reply = "حاضر يا صاحبي، عملت لك تايمر ${ArabicText.spokenDuration(seconds)}.",
+            action = PhoneAction("SET_TIMER", JSONObject().put("seconds", seconds).put("label", "كائني")),
+            mood = RobotMood.FOCUSED
         )
     }
 
-    /** «صحيني الساعة 7» / «اعمل منبه الساعة 7 ونص» / «منبه 9 بالليل» */
     private fun alarmReply(text: String): LocalReply? {
         val isAlarm = text.contains("منبه") || text.contains("صحيني") ||
             text.contains("اصحيني") || text.contains("صحني")
         if (!isAlarm) return null
-        var hour = extractNumber(text) ?: return null
+        var hour = ArabicText.extractNumber(text) ?: return null
         if (hour !in 0..23) return null
         val minute = when {
             text.contains("ونص") -> 30
             text.contains("وربع") -> 15
             text.contains("الا ربع") -> { hour -= 1; 45 }
+            text.contains("الا تلت") -> { hour -= 1; 40 }
             else -> extractMinuteAfterHour(text) ?: 0
         }
         if (hour < 0) hour += 24
@@ -926,37 +1063,26 @@ object LocalReplies {
         val spokenMinute = if (minute == 0) "" else " و$minute دقيقة"
         return LocalReply(
             reply = "حاضر يا صاحبي، ظبطت لك المنبه الساعة $spokenHour$spokenMinute.",
-            action = PhoneAction(
-                "SET_ALARM",
-                JSONObject().put("hour", hour).put("minute", minute).put("label", "كائني")
-            )
+            action = PhoneAction("SET_ALARM", JSONObject().put("hour", hour).put("minute", minute).put("label", "كائني")),
+            mood = RobotMood.HAPPY
         )
     }
 
     private fun extractMinuteAfterHour(text: String): Int? {
-        // "الساعه 7 و 25" style
         val match = Regex("""\d+\s*و\s*(\d{1,2})""").find(text) ?: return null
         val m = match.groupValues[1].toIntOrNull() ?: return null
         return if (m in 0..59) m else null
     }
 
-    private fun extractNumber(text: String): Int? {
-        Regex("""\d+""").find(text)?.value?.toIntOrNull()?.let { return it }
-        for ((word, value) in NUMBER_WORDS) {
-            if (text.contains(word)) return value
-        }
-        return null
+    private fun nextJoke(): String {
+        if (jokeBag.isEmpty()) jokeBag = JOKES.shuffled().toMutableList()
+        return jokeBag.removeAt(0)
     }
 
-    private val NUMBER_WORDS = listOf(
-        "خمسه واربعين" to 45, "خمسه وتلاتين" to 35, "خمسه وعشرين" to 25,
-        "خمسه عشر" to 15, "خمستاشر" to 15, "اربعتاشر" to 14, "تلتاشر" to 13,
-        "اتناشر" to 12, "حداشر" to 11, "عشره" to 10, "تسعه" to 9,
-        "تمانيه" to 8, "سبعه" to 7, "سته" to 6, "خمسه" to 5,
-        "اربعه" to 4, "تلاته" to 3, "اتنين" to 2, "واحد" to 1,
-        "نص ساعه" to 30, "ربع ساعه" to 15, "عشرين" to 20,
-        "تلاتين" to 30, "اربعين" to 40, "خمسين" to 50, "ستين" to 60
-    )
+    private fun nextFact(): String {
+        if (factBag.isEmpty()) factBag = FACTS.shuffled().toMutableList()
+        return factBag.removeAt(0)
+    }
 
     private val JOKES = listOf(
         "مرة واحد اشترى نضارة شمس، قعد يستنى الشمس تلبسها.",
@@ -968,7 +1094,9 @@ object LocalReplies {
         "مرة واحد ركب تاكسي، السواق قاله رايح فين؟ قاله أنا اللي بسألك إنت اللي سايق.",
         "مرة واحد فتح التلاجة لقى النور شغال، قاله إنت صاحي من إمتى؟",
         "مرة واحد سأل صاحبه إنت ليه لابس ساعة في كل إيد؟ قاله واحدة للتوقيت وواحدة للاحتياط.",
-        "مرة واحد راح يشتري خريطة، البائع قاله ضاعت، قاله طب دور عليها في الخريطة."
+        "مرة واحد راح يشتري خريطة، البائع قاله ضاعت، قاله طب دور عليها في الخريطة.",
+        "مرة واحد مهندس اتجوز دكتورة، خلفوا طفل بيكتب الكشف على أوتوكاد.",
+        "مرة واحد حط الموبايل في التلاجة عشان كان بيسخن، لقى البطارية ساقعة ومش راضية تشتغل."
     )
 
     private val FACTS = listOf(
@@ -977,33 +1105,10 @@ object LocalReplies {
         "معلومة: الأخطبوط عنده تلات قلوب ودمه أزرق.",
         "حكمة: اللي يزرع خير يحصد خير، حتى لو الحصاد اتأخر شوية.",
         "حكمة: الوقت اللي بيعدي مبيتعوضش، فخلي كل يوم ليه معنى.",
-        "معلومة: مخ الإنسان بيولد كهربا تكفي تولع لمبة صغيرة."
+        "معلومة: مخ الإنسان بيولد كهربا تكفي تولع لمبة صغيرة.",
+        "معلومة: القطط بتنام حوالي سبعين في المية من حياتها، ومرتاحة أكتر مننا.",
+        "معلومة: الموز يعتبر توت علمياً، بس الفراولة لأ!"
     )
 
-    private fun normalize(text: String): String {
-        val westernDigits = buildString {
-            for (c in text) {
-                append(
-                    when (c) {
-                        in '٠'..'٩' -> '0' + (c - '٠')
-                        in '۰'..'۹' -> '0' + (c - '۰')
-                        else -> c
-                    }
-                )
-            }
-        }
-        return westernDigits
-            .replace(Regex("[\\u064B-\\u0652\\u0640]"), "")
-            .replace('أ', 'ا')
-            .replace('إ', 'ا')
-            .replace('آ', 'ا')
-            .replace('ى', 'ي')
-            .replace('ة', 'ه')
-            .replace('ئ', 'ي')
-            .replace('ؤ', 'و')
-            .replace(Regex("[؟?!.،,؛:]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .lowercase(Locale.getDefault())
-            .trim()
-    }
+    private fun normalize(text: String): String = ArabicText.normalize(text)
 }

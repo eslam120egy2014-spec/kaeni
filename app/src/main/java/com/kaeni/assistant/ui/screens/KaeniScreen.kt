@@ -34,6 +34,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -54,9 +56,11 @@ import java.util.Locale
 /**
  * Pure-black Always-On-Display desk screen: clock, date and the robot
  * face only. No buttons, hints, pills or captions on the desk.
- * Tap anywhere to wake & listen (or stop while active).
+ * Tap anywhere to wake & listen (or stop while active), with subtle haptics.
  * Long-press anywhere opens Settings; a faint gear also fades in for
  * a few seconds after a tap, then disappears again.
+ * When a Pomodoro focus session is active, a razor-thin arc and subtle
+ * remaining time appear right beside the face.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -70,6 +74,7 @@ fun KaeniScreen(
     onRequestMicPermission: () -> Unit
 ) {
     val isSleeping = uiState.robotState == RobotState.SLEEPING
+    val haptic = LocalHapticFeedback.current
 
     // Update clock cleanly every second boundary
     var currentTimeMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -146,6 +151,7 @@ fun KaeniScreen(
                     interactionSource = interactionSource,
                     indication = null,
                     onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         gearVisible = true
                         if (!hasMicPermission) {
                             onRequestMicPermission()
@@ -153,7 +159,10 @@ fun KaeniScreen(
                             onFaceTap()
                         }
                     },
-                    onLongClick = { onOpenSettings() }
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onOpenSettings()
+                    }
                 )
         ) {
             Column(
@@ -188,7 +197,7 @@ fun KaeniScreen(
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                // Robot face centerpiece — nothing else on the desk
+                // Living robot face centerpiece
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -198,7 +207,24 @@ fun KaeniScreen(
                     RobotFace(
                         state = uiState.robotState,
                         accentColor = accentColor,
-                        rmsLevel = uiState.rmsLevel
+                        rmsLevel = uiState.rmsLevel,
+                        mood = uiState.robotMood,
+                        focusActive = uiState.focusActive,
+                        focusProgress = uiState.focusProgress,
+                        focusIsBreak = uiState.focusIsBreak,
+                        circadianNightTint = settings.circadianNightTintEnabled
+                    )
+                }
+
+                // Whisper countdown only while a Pomodoro focus session is actively running
+                if (uiState.focusActive && uiState.focusRemainingLabel.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = (if (uiState.focusIsBreak) "راحة " else "تركيز ") + uiState.focusRemainingLabel,
+                        color = accentColor.copy(alpha = 0.58f),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Light,
+                        letterSpacing = 1.sp
                     )
                 }
 
