@@ -212,7 +212,8 @@ fun KaeniScreen(
                         focusActive = uiState.focusActive,
                         focusProgress = uiState.focusProgress,
                         focusIsBreak = uiState.focusIsBreak,
-                        circadianNightTint = settings.circadianNightTintEnabled
+                        circadianNightTint = settings.circadianNightTintEnabled,
+                        style = settings.faceStyle
                     )
                 }
 

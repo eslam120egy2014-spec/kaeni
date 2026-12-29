@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import com.kaeni.assistant.model.FaceStyle
 import com.kaeni.assistant.model.RobotMood
 import com.kaeni.assistant.model.RobotState
 import com.kaeni.assistant.ui.theme.ErrorAmber
@@ -57,7 +58,8 @@ fun RobotFace(
     focusActive: Boolean = false,
     focusProgress: Float = 0f,
     focusIsBreak: Boolean = false,
-    circadianNightTint: Boolean = false
+    circadianNightTint: Boolean = false,
+    style: FaceStyle = FaceStyle.ROBOT
 ) {
     // Gentle warm amber shift late at night (00:00-05:30) on OLED,
     // and a soft pink tint for the love mood.
@@ -283,10 +285,14 @@ fun RobotFace(
             center = Offset(cx, cy - h * 0.04f)
         )
 
+        // Face-style backdrop (cat ears, owl tufts, crescent, sun rays,
+        // robot antenna), drawn in code; eyes/moods/focus stay shared.
+        drawFaceStyleBackdrop(style, cx, cy, w, h, eyeColor, bloomColor, breath, phase)
+
         // 2. Minimalist glowing oval eyes with iconic gentle inward slant
         val eyeSpacing = w * 0.225f
-        val eyeWidth = w * 0.205f
-        val baseEyeHeight = h * 0.34f
+        val eyeWidth = if (style == FaceStyle.MINIMAL) w * 0.11f else w * 0.205f
+        val baseEyeHeight = if (style == FaceStyle.MINIMAL) h * 0.20f else h * 0.34f
         val eyeCenterY = cy - h * 0.08f + driftY
         val rmsBoost = if (state == RobotState.LISTENING) 1f + smoothRms * 0.09f else 1f
 
@@ -338,6 +344,8 @@ fun RobotFace(
                 speakingBounce = if (state == RobotState.SPEAKING) abs(sin((phase * 4f).toDouble())).toFloat() else 0f
             )
         }
+
+        drawFaceStyleForeground(style, cx, cy, w, h, eyeColor, bloomColor)
 
         // 3. Hairline silk wave / thinking glider below eyes (zero chunky bars!)
         val lineY = cy + h * 0.25f
@@ -414,6 +422,161 @@ fun RobotFace(
                 )
             }
         }
+    }
+}
+
+
+private fun DrawScope.drawFaceStyleBackdrop(
+    style: FaceStyle,
+    cx: Float,
+    cy: Float,
+    w: Float,
+    h: Float,
+    color: Color,
+    bloomColor: Color,
+    breath: Float,
+    phase: Float
+) {
+    val topY = cy - h * 0.34f
+    when (style) {
+        FaceStyle.ROBOT -> {
+            drawLine(
+                color = color.copy(alpha = 0.55f),
+                start = Offset(cx, topY + h * 0.10f),
+                end = Offset(cx, topY - h * 0.06f),
+                strokeWidth = w * 0.008f,
+                cap = StrokeCap.Round
+            )
+            drawCircle(
+                color = bloomColor.copy(alpha = 0.35f + breath * 0.25f),
+                radius = w * 0.030f,
+                center = Offset(cx, topY - h * 0.09f)
+            )
+            drawCircle(
+                color = color,
+                radius = w * 0.014f,
+                center = Offset(cx, topY - h * 0.09f)
+            )
+        }
+        FaceStyle.CAT, FaceStyle.OWL -> {
+            val earSpread = w * 0.30f
+            val earW = w * 0.16f
+            val earH = if (style == FaceStyle.CAT) h * 0.30f else h * 0.20f
+            for (side in listOf(-1f, 1f)) {
+                val baseX = cx + side * earSpread
+                val path = Path().apply {
+                    moveTo(baseX - earW / 2f, topY + h * 0.16f)
+                    lineTo(baseX + side * earW * 0.18f, topY + h * 0.16f - earH)
+                    lineTo(baseX + earW / 2f, topY + h * 0.16f)
+                    close()
+                }
+                drawPath(path, color = bloomColor.copy(alpha = 0.16f))
+                drawPath(
+                    path,
+                    color = color.copy(alpha = 0.75f),
+                    style = Stroke(width = w * 0.008f, cap = StrokeCap.Round)
+                )
+            }
+        }
+        FaceStyle.MOON -> {
+            val r = w * 0.34f
+            val center = Offset(cx, cy - h * 0.02f)
+            drawCircle(
+                color = bloomColor.copy(alpha = 0.20f),
+                radius = r,
+                center = center,
+                style = Stroke(width = w * 0.030f)
+            )
+            drawArc(
+                color = color.copy(alpha = 0.80f),
+                startAngle = 55f,
+                sweepAngle = 250f,
+                useCenter = false,
+                topLeft = Offset(center.x - r, center.y - r),
+                size = Size(r * 2f, r * 2f),
+                style = Stroke(width = w * 0.016f, cap = StrokeCap.Round)
+            )
+            // Small star beside the crescent.
+            val sx = cx + w * 0.30f
+            val sy = cy - h * 0.30f
+            val sr = w * 0.022f * (0.85f + breath * 0.3f)
+            drawLine(color, Offset(sx - sr, sy), Offset(sx + sr, sy), w * 0.007f, StrokeCap.Round)
+            drawLine(color, Offset(sx, sy - sr), Offset(sx, sy + sr), w * 0.007f, StrokeCap.Round)
+        }
+        FaceStyle.SUN -> {
+            val rIn = w * 0.34f
+            val center = Offset(cx, cy - h * 0.02f)
+            for (i in 0 until 12) {
+                val angle = (i * 30f + sin(phase.toDouble()).toFloat() * 3f) * PI.toFloat() / 180f
+                val long = i % 2 == 0
+                val rOut = rIn + w * if (long) 0.085f else 0.05f
+                drawLine(
+                    color = color.copy(alpha = if (long) 0.75f else 0.45f),
+                    start = Offset(center.x + cos(angle) * rIn, center.y + sin(angle) * rIn * 0.82f),
+                    end = Offset(center.x + cos(angle) * rOut, center.y + sin(angle) * rOut * 0.82f),
+                    strokeWidth = w * 0.009f,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+        FaceStyle.MINIMAL -> Unit
+    }
+}
+
+private fun DrawScope.drawFaceStyleForeground(
+    style: FaceStyle,
+    cx: Float,
+    cy: Float,
+    w: Float,
+    h: Float,
+    color: Color,
+    bloomColor: Color
+) {
+    when (style) {
+        FaceStyle.CAT -> {
+            // Whiskers + tiny nose.
+            for (side in listOf(-1f, 1f)) {
+                for (row in 0 until 3) {
+                    val y = cy + h * (0.10f + row * 0.055f)
+                    drawLine(
+                        color = color.copy(alpha = 0.45f),
+                        start = Offset(cx + side * w * 0.13f, y),
+                        end = Offset(cx + side * w * 0.40f, y + (row - 1) * h * 0.035f),
+                        strokeWidth = w * 0.005f,
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+            val nose = Path().apply {
+                moveTo(cx - w * 0.022f, cy + h * 0.10f)
+                lineTo(cx + w * 0.022f, cy + h * 0.10f)
+                lineTo(cx, cy + h * 0.145f)
+                close()
+            }
+            drawPath(nose, color = bloomColor.copy(alpha = 0.85f))
+        }
+        FaceStyle.OWL -> {
+            // Brow arcs + small beak.
+            for (side in listOf(-1f, 1f)) {
+                drawArc(
+                    color = color.copy(alpha = 0.55f),
+                    startAngle = if (side < 0) 200f else 290f,
+                    sweepAngle = 90f,
+                    useCenter = false,
+                    topLeft = Offset(cx + side * w * 0.225f - w * 0.15f, cy - h * 0.34f),
+                    size = Size(w * 0.30f, h * 0.30f),
+                    style = Stroke(width = w * 0.008f, cap = StrokeCap.Round)
+                )
+            }
+            val beak = Path().apply {
+                moveTo(cx - w * 0.035f, cy + h * 0.08f)
+                lineTo(cx + w * 0.035f, cy + h * 0.08f)
+                lineTo(cx, cy + h * 0.17f)
+                close()
+            }
+            drawPath(beak, color = Color(0xFFFFC98B).copy(alpha = 0.9f))
+        }
+        else -> Unit
     }
 }
 

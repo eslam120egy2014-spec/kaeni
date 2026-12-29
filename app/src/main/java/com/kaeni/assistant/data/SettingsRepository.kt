@@ -3,6 +3,7 @@ package com.kaeni.assistant.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.kaeni.assistant.model.AiProvider
+import com.kaeni.assistant.model.FaceStyle
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.VoiceEngine
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -81,8 +82,15 @@ class SettingsRepository private constructor(context: Context) {
             serviceEnabledByUser = prefs.getBoolean(KEY_SERVICE_ENABLED_BY_USER, true),
             deskModeEnabled = prefs.getBoolean(KEY_DESK_MODE_ENABLED, false),
             wakeWordEnabled = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false),
-            wakeWords = prefs.getString(KEY_WAKE_WORDS, "كائني,يا كائني,اصحى").orEmpty()
-                .ifBlank { "كائني,يا كائني,اصحى" },
+            // Generic words like «اصحى» alone used to wake Kaeni from
+            // ordinary conversation/TV through the recognizer fallback;
+            // strip them on migration, keep only real call phrases.
+            wakeWords = prefs.getString(KEY_WAKE_WORDS, "يا كائني").orEmpty()
+                .split(",", "،")
+                .map { it.trim() }
+                .filter { it.isNotBlank() && it !in GENERIC_WAKE_WORDS }
+                .joinToString(",")
+                .ifBlank { "يا كائني" },
             wakeSensitivity = prefs.getFloat(KEY_WAKE_SENSITIVITY, 0.55f).coerceIn(0f, 1f),
             customWakePhraseName = prefs.getString(KEY_CUSTOM_WAKE_PHRASE, "يا كو").orEmpty()
                 .ifBlank { "يا كو" },
@@ -97,7 +105,10 @@ class SettingsRepository private constructor(context: Context) {
             returnToSleepDelayMs = prefs.getLong(KEY_SLEEP_DELAY_MS, 1800L).coerceIn(500L, 10000L),
             showCaptions = prefs.getBoolean(KEY_SHOW_CAPTIONS, true),
             burnInShiftEnabled = prefs.getBoolean(KEY_BURN_IN_SHIFT, true),
-            accentHex = prefs.getString(KEY_ACCENT_HEX, "#F2F7FA").orEmpty().ifBlank { "#F2F7FA" }
+            accentHex = prefs.getString(KEY_ACCENT_HEX, "#F2F7FA").orEmpty().ifBlank { "#F2F7FA" },
+            faceStyle = FaceStyle.entries.firstOrNull {
+                it.name == prefs.getString(KEY_FACE_STYLE, FaceStyle.ROBOT.name)
+            } ?: FaceStyle.ROBOT
         )
     }
 
@@ -130,6 +141,7 @@ class SettingsRepository private constructor(context: Context) {
             .putBoolean(KEY_SHOW_CAPTIONS, next.showCaptions)
             .putBoolean(KEY_BURN_IN_SHIFT, next.burnInShiftEnabled)
             .putString(KEY_ACCENT_HEX, next.accentHex)
+            .putString(KEY_FACE_STYLE, next.faceStyle.name)
         SecurePrefs.putSecret(editor, KEY_API_KEY, next.apiKey)
         SecurePrefs.putSecret(editor, KEY_GROQ_API_KEY, next.groqApiKey)
         SecurePrefs.putSecret(editor, KEY_OPENROUTER_API_KEY, next.openRouterApiKey)
@@ -175,6 +187,8 @@ class SettingsRepository private constructor(context: Context) {
         private const val KEY_SHOW_CAPTIONS = "show_captions"
         private const val KEY_BURN_IN_SHIFT = "burn_in_shift_enabled"
         private const val KEY_ACCENT_HEX = "accent_hex"
+        private const val KEY_FACE_STYLE = "face_style"
+        private val GENERIC_WAKE_WORDS = setOf("اصحى", "اصحي", "كائني", "كايني")
 
         @Volatile
         private var INSTANCE: SettingsRepository? = null

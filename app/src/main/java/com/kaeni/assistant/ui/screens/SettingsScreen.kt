@@ -76,6 +76,10 @@ import com.kaeni.assistant.ai.AiResult
 import com.kaeni.assistant.ai.ModelsResult
 import com.kaeni.assistant.ai.UsageCounter
 import com.kaeni.assistant.model.AiProvider
+import com.kaeni.assistant.model.FaceStyle
+import com.kaeni.assistant.model.RobotMood
+import com.kaeni.assistant.model.RobotState
+import com.kaeni.assistant.ui.components.RobotFace
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.KaeniUiState
 import com.kaeni.assistant.model.VoiceEngine
@@ -964,6 +968,65 @@ fun SettingsScreen(
                         accentColor = accentColor,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(phoneActionsEnabled = v) } }
                     )
+                }
+
+                // Face shape picker with live previews (drawn in code).
+                SettingsCard(title = "شكل وش كائني") {
+                    Text(
+                        text = "اختار شكل الوش، وكل الأشكال بتشتغل مع التعبيرات وقوس التركيز ولون الليل. اختيارك بيتحفظ ومش بيتمسح مع التحديث.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        FaceStyle.entries.forEach { style ->
+                            val selected = settings.faceStyle == style
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .width(96.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (selected) accentColor.copy(alpha = 0.14f) else SurfaceElevated)
+                                    .border(
+                                        width = if (selected) 2.dp else 1.dp,
+                                        color = if (selected) accentColor else BorderSubtle,
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable {
+                                        onUpdateSettings { it.copy(faceStyle = style) }
+                                    }
+                                    .padding(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(58.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(OledBlack),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    RobotFace(
+                                        state = RobotState.LISTENING,
+                                        accentColor = accentColor,
+                                        rmsLevel = 0.25f,
+                                        mood = RobotMood.HAPPY,
+                                        style = style
+                                    )
+                                }
+                                Text(
+                                    text = style.label,
+                                    color = if (selected) TextPrimary else TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // 3. Appearance (Robot Face Accent)

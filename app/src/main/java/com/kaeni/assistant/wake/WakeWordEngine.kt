@@ -9,7 +9,11 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.ln
@@ -159,10 +163,18 @@ class WakeWordEngine(
             return "الصوت قصير قوي، قول «$name» بوضوح وبهدوء"
         }
         val data = phrases.getValue(phrase)
+        val previousTemplates = data.templates
+        val previousThreshold = data.threshold
         val updated = (data.templates + listOf(features)).takeLast(MAX_TEMPLATES)
         data.templates = updated
         data.threshold = calibrateThreshold(updated)
-        saveTemplates(data)
+        if (!saveTemplates(data)) {
+            // Never claim a sample was learned when it is not on disk:
+            // that is exactly how samples "disappeared after a while".
+            data.templates = previousTemplates
+            data.threshold = previousThreshold
+            return "العينة ما اتحفظتش على الموبايل، جرب تسجلها تاني"
+        }
         return if (updated.size < RECOMMENDED_TEMPLATES) {
             "اتسجلت عينة ${updated.size} من $RECOMMENDED_TEMPLATES لـ«$name»، سجل تاني بنفس صوتك الطبيعي"
         } else {
@@ -179,19 +191,20 @@ class WakeWordEngine(
         if (features.size < MIN_FEATURE_FRAMES) {
             return "الصوت قصير قوي، جرب تقول الجملة اللي بتصحيه غلط تاني"
         }
+        val previous = negativeData.templates
         val updated = (negativeData.templates + listOf(features)).takeLast(MAX_NEGATIVE_TEMPLATES)
         negativeData.templates = updated
-        saveTemplates(negativeData)
+        if (!saveTemplates(negativeData)) {
+            negativeData.templates = previous
+            return "عينة الرفض ما اتحفظتش على الموبايل، جرب تاني"
+        }
         return "تمام، ضفت عينة رفض (${updated.size}). مش هيصحى على الصوت الشبيه ده!"
     }
 
     fun clearNegativeTemplates(): String {
         stop()
         negativeData.templates = emptyList()
-        try {
-            if (negativeData.file.exists()) negativeData.file.delete()
-        } catch (_: Exception) {
-        }
+        deleteTemplateFiles(negativeData)
         return "اتمسحت عينات الرفض."
     }
 
@@ -201,70 +214,86 @@ class WakeWordEngine(
         val data = phrases.getValue(phrase)
         data.templates = emptyList()
         data.threshold = DEFAULT_THRESHOLD
-        try {
-            if (data.file.exists()) data.file.delete()
-        } catch (_: Exception) {
-        }
+        deleteTemplateFiles(data)
         return "اتمسحت عينات «$name»، سجلها ٣ مرات من جديد لو عايزها"
     }
 
     // ---- Detection loop ----
 
     private fun detectionLoop() {
+        var confirmUntilMs = 0L
         while (running) {
             val pcm = captureSpeechSegment(timeoutMs = 0L) ?: break
             if (!running) break
             val features = Mfcc.extract(pcm)
             if (features.size < MIN_FEATURE_FRAMES) continue
-            if (matchesWakeWord(features)) {
-                val now = System.currentTimeMillis()
+            val decision = matchDecision(features)
+            val now = System.currentTimeMillis()
+            val confirmed = decision == WakeMatchPolicy.Decision.WAKE ||
+                (decision == WakeMatchPolicy.Decision.CONFIRM_NEEDED && now <= confirmUntilMs)
+            if (confirmed) {
                 if (now - lastDetectionMs > DETECTION_COOLDOWN_MS) {
                     lastDetectionMs = now
                     running = false
                     onDetected()
                     break
                 }
+            } else if (decision == WakeMatchPolicy.Decision.CONFIRM_NEEDED) {
+                // Borderline match (TV / similar word territory): only a
+                // second matching call within a few seconds wakes him.
+                confirmUntilMs = now + CONFIRM_WINDOW_MS
             }
         }
     }
 
-    private fun matchesWakeWord(features: Array<FloatArray>): Boolean =
-        WakePhrase.entries.any { matchesPhrase(features, it) }
+    private fun matchDecision(features: Array<FloatArray>): WakeMatchPolicy.Decision {
+        var result = WakeMatchPolicy.Decision.NONE
+        for (phrase in WakePhrase.entries) {
+            val d = matchPhrase(features, phrase)
+            if (d == WakeMatchPolicy.Decision.WAKE) return d
+            if (d == WakeMatchPolicy.Decision.CONFIRM_NEEDED) result = d
+        }
+        return result
+    }
 
-    private fun matchesPhrase(features: Array<FloatArray>, phrase: WakePhrase): Boolean {
+    private fun matchPhrase(
+        features: Array<FloatArray>,
+        phrase: WakePhrase
+    ): WakeMatchPolicy.Decision {
         val data = phrases.getValue(phrase)
-        if (data.templates.isEmpty()) return false
+        if (data.templates.isEmpty()) return WakeMatchPolicy.Decision.NONE
         val strictness = if (phrase == WakePhrase.CUSTOM && isShortPhrase(customPhraseName)) {
             SHORT_PHRASE_STRICTNESS
         } else {
             1f
         }
-        val threshold = data.threshold * (0.85f + sensitivity * 0.30f) * strictness
+        // Stricter than before (was 0.85 + sensitivity*0.30): at the
+        // default 55% sensitivity the gate is ~11% tighter, which is
+        // the false-wake fix; the slider still loosens it on request.
+        val threshold = data.threshold * (0.78f + sensitivity * 0.22f) * strictness
         var hits = 0
         var best = Float.MAX_VALUE
         for (template in data.templates) {
             val ratio = features.size.toFloat() / template.size.toFloat()
-            if (ratio < 0.5f || ratio > 2.0f) continue
+            if (ratio < 0.55f || ratio > 1.7f) continue
             val distance = Dtw.distance(features, template)
             if (distance < best) best = distance
             if (distance <= threshold) hits++
         }
-        val positiveMatch = if (data.templates.size >= 3) hits >= 2 else best <= threshold
-        if (!positiveMatch) return false
-
-        // False-wake guard: if the utterance is clearly closer to a recorded
-        // negative (noise / wrong word) sample than to our wake phrase, reject it.
-        if (negativeData.templates.isNotEmpty()) {
-            var bestNeg = Float.MAX_VALUE
-            for (neg in negativeData.templates) {
-                val ratio = features.size.toFloat() / neg.size.toFloat()
-                if (ratio < 0.45f || ratio > 2.2f) continue
-                val d = Dtw.distance(features, neg)
-                if (d < bestNeg) bestNeg = d
-            }
-            if (bestNeg < best * NEGATIVE_REJECT_RATIO) return false
+        var bestNeg = Float.MAX_VALUE
+        for (neg in negativeData.templates) {
+            val ratio = features.size.toFloat() / neg.size.toFloat()
+            if (ratio < 0.45f || ratio > 2.2f) continue
+            val d = Dtw.distance(features, neg)
+            if (d < bestNeg) bestNeg = d
         }
-        return true
+        return WakeMatchPolicy.decide(
+            best = best,
+            hits = hits,
+            templateCount = data.templates.size,
+            threshold = threshold,
+            bestNegative = bestNeg
+        )
     }
 
     private fun isShortPhrase(name: String): Boolean =
@@ -387,52 +416,87 @@ class WakeWordEngine(
         loadTemplates(negativeData)
     }
 
+    private fun backupFile(data: PhraseData): File =
+        File(appContext.filesDir, data.file.name + ".bak")
+
     private fun loadTemplates(data: PhraseData) {
-        data.templates = emptyList()
-        data.threshold = DEFAULT_THRESHOLD
-        if (!data.file.exists()) return
-        try {
-            DataInputStream(FileInputStream(data.file)).use { input ->
-                if (input.readInt() != TEMPLATE_MAGIC) return
-                data.threshold = input.readFloat()
-                    .coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
-                val count = input.readInt().coerceIn(0, MAX_NEGATIVE_TEMPLATES)
-                val loaded = mutableListOf<Array<FloatArray>>()
-                repeat(count) {
-                    val frames = input.readInt()
-                    val dim = input.readInt()
-                    if (frames !in 1..MAX_FEATURE_FRAMES || dim != Mfcc.DIMENSION) return
-                    val template = Array(frames) {
-                        FloatArray(dim) { input.readFloat() }
-                    }
-                    loaded += template
-                }
-                data.templates = loaded
+        val decoded = readTemplateFile(data.file)
+            ?: readTemplateFile(backupFile(data))?.also { restored ->
+                // Main file missing/corrupt but backup is good: restore
+                // it so enrolled samples survive a bad write or kill.
+                data.templates = restored.templates
+                data.threshold = restored.threshold
+                saveTemplates(data)
             }
-        } catch (_: Exception) {
+        if (decoded == null) {
             data.templates = emptyList()
             data.threshold = DEFAULT_THRESHOLD
+            return
+        }
+        data.templates = decoded.templates
+        data.threshold = decoded.threshold.coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
+    }
+
+    private fun readTemplateFile(file: File): WakeTemplateCodec.Decoded? {
+        if (!file.exists() || file.length() == 0L) return null
+        return try {
+            WakeTemplateCodec.decode(file.readBytes(), MAX_NEGATIVE_TEMPLATES)
+        } catch (_: Exception) {
+            null
         }
     }
 
-    private fun saveTemplates(data: PhraseData) {
-        try {
-            val tmp = File(appContext.filesDir, data.file.name + ".tmp")
-            DataOutputStream(FileOutputStream(tmp)).use { out ->
-                out.writeInt(TEMPLATE_MAGIC)
-                out.writeFloat(data.threshold)
-                out.writeInt(data.templates.size)
-                for (template in data.templates) {
-                    out.writeInt(template.size)
-                    out.writeInt(Mfcc.DIMENSION)
-                    for (frame in template) {
-                        for (value in frame) out.writeFloat(value)
-                    }
+    /**
+     * Durable save: write temp file, fsync, keep previous good file as
+     * .bak, atomically replace (never delete-then-rename, which lost
+     * samples if the rename failed or the process died in between),
+     * then read back and verify the count actually landed on disk.
+     */
+    private fun saveTemplates(data: PhraseData): Boolean {
+        val tmp = File(appContext.filesDir, data.file.name + ".tmp")
+        return try {
+            val bytes = WakeTemplateCodec.encode(data.threshold, data.templates)
+            FileOutputStream(tmp).use { out ->
+                out.write(bytes)
+                out.flush()
+                out.channel.force(true)
+            }
+            if (data.file.exists() && readTemplateFile(data.file) != null) {
+                try {
+                    Files.copy(
+                        data.file.toPath(), backupFile(data).toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                } catch (_: Exception) {
                 }
             }
-            if (data.file.exists()) data.file.delete()
-            tmp.renameTo(data.file)
+            try {
+                Files.move(
+                    tmp.toPath(), data.file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: Exception) {
+                Files.move(
+                    tmp.toPath(), data.file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+            val verified = readTemplateFile(data.file)
+            verified != null && verified.templates.size == data.templates.size
         } catch (_: Exception) {
+            try { tmp.delete() } catch (_: Exception) {}
+            false
+        }
+    }
+
+    private fun deleteTemplateFiles(data: PhraseData) {
+        for (f in listOf(
+            data.file,
+            backupFile(data),
+            File(appContext.filesDir, data.file.name + ".tmp")
+        )) {
+            try { if (f.exists()) f.delete() } catch (_: Exception) {}
         }
     }
 
@@ -440,21 +504,20 @@ class WakeWordEngine(
         const val RECOMMENDED_TEMPLATES = 3
         private const val MAX_TEMPLATES = 5
         private const val MAX_NEGATIVE_TEMPLATES = 8
-        private const val NEGATIVE_REJECT_RATIO = 1.05f
+        private const val CONFIRM_WINDOW_MS = 5_000L
         private const val TEMPLATE_FILE_NAME = "kaeni_wake_templates.bin"
         private const val CUSTOM_TEMPLATE_FILE_NAME = "kaeni_wake_custom_templates.bin"
         private const val NEGATIVE_TEMPLATE_FILE_NAME = "kaeni_wake_negative_templates.bin"
         // Short custom phrases get a tighter threshold (false-wake guard).
         private const val SHORT_PHRASE_MAX_CHARS = 6
         private const val SHORT_PHRASE_STRICTNESS = 0.88f
-        private const val TEMPLATE_MAGIC = 0x4B41454E // "KAEN"
         private const val SAMPLE_RATE = 16_000
         private const val CHUNK_SAMPLES = 320 // 20 ms
         private const val PRE_ROLL_CHUNKS = 12 // 240 ms before speech onset
         private const val END_SILENCE_CHUNKS = 18 // 360 ms of quiet ends it
         private const val MIN_SPEECH_SAMPLES = SAMPLE_RATE * 35 / 100 // 0.35 s
         private const val MAX_SEGMENT_SAMPLES = SAMPLE_RATE * 22 / 10 // 2.2 s
-        private const val MIN_FEATURE_FRAMES = 18
+        private const val MIN_FEATURE_FRAMES = 22
         private const val MAX_FEATURE_FRAMES = 400
         private const val ENROLL_TIMEOUT_MS = 8_000L
         private const val DETECTION_COOLDOWN_MS = 2_500L
@@ -465,6 +528,96 @@ class WakeWordEngine(
         private const val DEFAULT_THRESHOLD = 3.0f
         private const val MIN_THRESHOLD = 2.2f
         private const val MAX_THRESHOLD = 4.2f
+    }
+}
+
+
+/**
+ * Pure encode/decode for wake templates (unit-testable). Decoding is
+ * partial-tolerant: a truncated/corrupt tail keeps the templates that
+ * were read intact instead of discarding every enrolled sample.
+ */
+internal object WakeTemplateCodec {
+    const val MAGIC = 0x4B41454E // "KAEN"
+    private const val MAX_FEATURE_FRAMES = 400
+
+    data class Decoded(val threshold: Float, val templates: List<Array<FloatArray>>)
+
+    fun encode(threshold: Float, templates: List<Array<FloatArray>>): ByteArray {
+        val buffer = ByteArrayOutputStream()
+        DataOutputStream(buffer).use { out ->
+            out.writeInt(MAGIC)
+            out.writeFloat(threshold)
+            out.writeInt(templates.size)
+            for (template in templates) {
+                out.writeInt(template.size)
+                out.writeInt(Mfcc.DIMENSION)
+                for (frame in template) {
+                    for (value in frame) out.writeFloat(value)
+                }
+            }
+        }
+        return buffer.toByteArray()
+    }
+
+    fun decode(bytes: ByteArray, maxTemplates: Int): Decoded? {
+        return try {
+            DataInputStream(ByteArrayInputStream(bytes)).use { input ->
+                if (input.readInt() != MAGIC) return null
+                val threshold = input.readFloat()
+                val count = input.readInt().coerceIn(0, maxTemplates)
+                val loaded = mutableListOf<Array<FloatArray>>()
+                try {
+                    for (i in 0 until count) {
+                        val frames = input.readInt()
+                        val dim = input.readInt()
+                        if (frames !in 1..MAX_FEATURE_FRAMES || dim != Mfcc.DIMENSION) {
+                            break
+                        }
+                        loaded += Array(frames) { FloatArray(dim) { input.readFloat() } }
+                    }
+                } catch (_: Exception) {
+                    // Keep whatever decoded cleanly before the damage.
+                }
+                Decoded(threshold, loaded)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+/**
+ * Wake decision policy (unit-testable): strong matches wake at once,
+ * borderline matches need a second matching call within seconds, and
+ * anything closer to a recorded negative sample is rejected.
+ */
+internal object WakeMatchPolicy {
+    enum class Decision { NONE, CONFIRM_NEEDED, WAKE }
+
+    // Reject when a negative sample is within this factor of the best
+    // positive distance (was effectively 1.05, too weak to matter).
+    const val NEGATIVE_REJECT_RATIO = 1.25f
+    const val STRONG_FRACTION = 0.85f
+
+    fun decide(
+        best: Float,
+        hits: Int,
+        templateCount: Int,
+        threshold: Float,
+        bestNegative: Float
+    ): Decision {
+        if (best == Float.MAX_VALUE || hits == 0 || templateCount == 0) {
+            return Decision.NONE
+        }
+        val requiredHits = if (templateCount >= 2) 2 else 1
+        if (hits < requiredHits) return Decision.NONE
+        if (bestNegative <= best * NEGATIVE_REJECT_RATIO) return Decision.NONE
+        return when {
+            best <= threshold * STRONG_FRACTION -> Decision.WAKE
+            best <= threshold -> Decision.CONFIRM_NEEDED
+            else -> Decision.NONE
+        }
     }
 }
 

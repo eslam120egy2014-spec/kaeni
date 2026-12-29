@@ -36,6 +36,19 @@ enum class RobotMood(val tag: String) {
     }
 }
 
+/**
+ * Selectable face shapes, all drawn in code (no external images).
+ * Default stays the original robot so nothing changes unasked.
+ */
+enum class FaceStyle(val label: String) {
+    ROBOT("روبوت"),
+    CAT("قطة"),
+    OWL("بومة"),
+    MOON("هلال"),
+    MINIMAL("عيون بسيطة"),
+    SUN("شمس")
+}
+
 enum class AiProvider(val displayName: String, val defaultModel: String, val defaultBaseUrl: String) {
     GEMINI(
         displayName = "Google Gemini",
@@ -89,7 +102,7 @@ data class KaeniSettings(
     val wakeWordEnabled: Boolean = false,
     // 0 = strict (fewer false wakes, may miss), 1 = forgiving.
     val wakeSensitivity: Float = 0.55f,
-    val wakeWords: String = "كائني,يا كائني,اصحى",
+    val wakeWords: String = "يا كائني",
     // User-chosen wake phrase: any word he names here and enrolls with
     // his own voice. «يا كو» is only the default example; «يا كائني»
     // always stays enrolled separately.
@@ -108,7 +121,8 @@ data class KaeniSettings(
     val returnToSleepDelayMs: Long = 1800L,
     val showCaptions: Boolean = true,
     val burnInShiftEnabled: Boolean = true,
-    val accentHex: String = "#F2F7FA"
+    val accentHex: String = "#F2F7FA",
+    val faceStyle: FaceStyle = FaceStyle.ROBOT
 ) {
     companion object {
         const val GROQ_BASE_URL = "https://api.groq.com/openai/v1"

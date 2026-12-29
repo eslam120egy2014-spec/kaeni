@@ -386,6 +386,10 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
             ACTION_CLEAR_HISTORY -> conversationHistory.clear()
             ACTION_SYNC_SETTINGS -> {
                 syncWakeWordCpuLock()
+                // Counts shown in Settings must come from the templates
+                // actually stored on disk, refreshed on every sync.
+                wakeEngine().reloadTemplates()
+                publishWakeCounts()
                 maybeScheduleWakeWord()
             }
             ACTION_ENROLL_WAKE_WORD -> enrollWakeWordSample(phraseFromIntent(intent))
@@ -2112,11 +2116,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun handleWakeWordCandidates(matches: List<String>) {
+        // Only real call phrases may wake him through the recognizer
+        // fallback. Generic words («اصحى» alone, «كائني» alone) in old
+        // settings made ordinary conversation/TV open the face.
+        val generic = setOf("اصحي", "كايني", "كائني")
         val wakeWords = (settingsRepo.settings.value.wakeWords
             .split(",", "،") +
             listOf("يا كائني", settingsRepo.settings.value.customWakePhraseName))
             .map { normalizeArabic(it) }
-            .filter { it.isNotBlank() }
+            .filter { it.isNotBlank() && it !in generic && it.replace(" ", "").length >= 4 }
             .distinct()
 
         for (candidate in matches) {

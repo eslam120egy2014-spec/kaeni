@@ -9,6 +9,8 @@ import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.RobotMood
 import com.kaeni.assistant.util.ArabicText
 import com.kaeni.assistant.voice.OfflineEgyptianVoice
+import com.kaeni.assistant.wake.WakeMatchPolicy
+import com.kaeni.assistant.wake.WakeTemplateCodec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -167,5 +169,46 @@ class KaeniCoreTests {
         assertTrue(env.isNotEmpty())
         assertTrue(env.first() > 0.9f)
         assertTrue(env.last() < 0.05f)
+    }
+
+    @Test
+    fun wakeTemplatesSurviveEncodeDecodeRoundTrip() {
+        val template = Array(30) { frame -> FloatArray(24) { dim -> frame * 0.01f + dim } }
+        val bytes = WakeTemplateCodec.encode(3.1f, listOf(template, template))
+        val decoded = WakeTemplateCodec.decode(bytes, maxTemplates = 8)
+        assertNotNull(decoded)
+        assertEquals(2, decoded!!.templates.size)
+        assertEquals(30, decoded.templates[0].size)
+        assertEquals(3.1f, decoded.threshold, 0.001f)
+        // A truncated tail keeps the templates that decoded cleanly
+        // instead of losing every enrolled sample.
+        val truncated = WakeTemplateCodec.decode(bytes.copyOf(bytes.size - 40), maxTemplates = 8)
+        assertNotNull(truncated)
+        assertTrue(truncated!!.templates.size >= 1)
+        assertNull(WakeTemplateCodec.decode(byteArrayOf(1, 2, 3), maxTemplates = 8))
+    }
+
+    @Test
+    fun wakeMatchPolicyRejectsBorderlineAndNegative() {
+        // Strong match wakes at once.
+        assertEquals(
+            WakeMatchPolicy.Decision.WAKE,
+            WakeMatchPolicy.decide(best = 2.0f, hits = 2, templateCount = 3, threshold = 3.0f, bestNegative = Float.MAX_VALUE)
+        )
+        // Borderline needs confirmation.
+        assertEquals(
+            WakeMatchPolicy.Decision.CONFIRM_NEEDED,
+            WakeMatchPolicy.decide(best = 2.9f, hits = 2, templateCount = 3, threshold = 3.0f, bestNegative = Float.MAX_VALUE)
+        )
+        // Closer to a negative sample: rejected even if strong.
+        assertEquals(
+            WakeMatchPolicy.Decision.NONE,
+            WakeMatchPolicy.decide(best = 2.0f, hits = 3, templateCount = 3, threshold = 3.0f, bestNegative = 2.2f)
+        )
+        // One hit out of three templates is not enough.
+        assertEquals(
+            WakeMatchPolicy.Decision.NONE,
+            WakeMatchPolicy.decide(best = 2.0f, hits = 1, templateCount = 3, threshold = 3.0f, bestNegative = Float.MAX_VALUE)
+        )
     }
 }
