@@ -50,3 +50,22 @@ CANDIDATE ONLY — automated gate passed, but 12 device/emulator items are UNPRO
   the code push itself is still awaiting approval.
 - Next step: user approves the GitHub write card promptly on retry;
   then push code, attempt workflow push, and follow the emulator run.
+
+## Update 2026-12-29 16:11 EET — code pushed, workflow blocked by integration permission
+
+- User said «ارفع دلوقتي وهراقب البطاقة» and approved the GitHub write card.
+- Code push SUCCEEDED: 42 UTF-8 files (workflow excluded) to main,
+  commit 41b2bdb4603ac7fd30e9676d9b487f8d793fcc8b, verified as branch head.
+- Workflow push attempted two legitimate ways, both user-approved, both
+  rejected by GitHub integration permission:
+  1. push_files snapshot of .github/workflows/build-apk.yml ->
+     POST git/trees 403 "Resource not accessible by integration".
+  2. create_or_update_file for the same path ->
+     PUT contents/.github/workflows/build-apk.yml 403 same message.
+- Therefore no GitHub Actions emulator run exists yet; main head unchanged
+  by the failed attempts. The Muse GitHub App lacks workflows permission
+  for this repository; granting it (repo Settings -> Actions / app
+  permissions) or the user committing the workflow file himself are the
+  unblock paths. No credential workaround was attempted.
+- Verdict unchanged: CANDIDATE ONLY, 12 device items UNPROVEN, not 100%
+  tested, not recommended for download.
