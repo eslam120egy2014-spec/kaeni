@@ -2,10 +2,16 @@ package com.kaeni.assistant.speech
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -145,6 +151,32 @@ object OfflineStt {
     private val downloadMutex = Mutex()
     private val sessionLock = Any()
 
+    /** Background deletions: [deleteModel] must never block the UI. */
+    private val deleteScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    /**
+     * Set synchronously by [deleteModel] so [isDownloaded] (and the
+     * Settings button reading it right after the tap) already sees
+     * "gone" while the files are removed in the background.
+     * Cleared by the next [download] once deletion has finished.
+     */
+    @Volatile
+    private var deletedFlag = false
+
+    @Volatile
+    private var deletionJob: Deferred<Unit>? = null
+
+    /**
+     * Bumped by [deleteModel]; a download started before the delete
+     * aborts and cleans up instead of resurrecting the model.
+     */
+    @Volatile
+    private var downloadGeneration = 0L
+
+    /** Live download connection, disconnected by [deleteModel]. */
+    @Volatile
+    private var activeDownload: HttpURLConnection? = null
+
     @Volatile
     private var session: OrtSession? = null
 
@@ -162,7 +194,7 @@ object OfflineStt {
 
     /** True only when every model file is present and size-sane. */
     fun isDownloaded(context: Context): Boolean =
-        MODEL_FILES.all { file ->
+        !deletedFlag && MODEL_FILES.all { file ->
             val f = modelFile(context, file)
             f.isFile && f.length() in file.minBytes..file.maxBytes
         }
@@ -180,7 +212,15 @@ object OfflineStt {
     suspend fun download(
         context: Context,
         onProgress: (Float) -> Unit
-    ): Result<Unit> = downloadMutex.withLock {
+    ): Result<Unit> {
+        // Capture before queueing on the mutex: a delete pressed
+        // while this download waits must still abort it.
+        val generation = downloadGeneration
+        return downloadMutex.withLock {
+        // A delete still running in the background must finish
+        // before new files are written, or it would remove them.
+        deletionJob?.await()
+        if (generation == downloadGeneration) deletedFlag = false
         withContext(Dispatchers.IO) {
             try {
                 if (isDownloaded(context)) {
@@ -200,7 +240,7 @@ object OfflineStt {
                         onProgress(progressOf(completedBytes))
                         continue
                     }
-                    downloadOne(context, file) { fileDone ->
+                    downloadOne(context, file, generation) { fileDone ->
                         onProgress(progressOf(completedBytes + fileDone))
                     }
                     completedBytes += file.approxBytes
@@ -211,14 +251,17 @@ object OfflineStt {
             } catch (e: CancellationException) {
                 // Keep the .part files: the next attempt resumes.
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Result.failure(
                     IllegalStateException(
                         e.message
                             ?: "التحميل وقف، اللي نزل محفوظ، دوس تحميل تاني وهيكمل من مكانه."
                     )
                 )
+            } finally {
+                activeDownload = null
             }
+        }
         }
     }
 
@@ -230,8 +273,10 @@ object OfflineStt {
     private suspend fun downloadOne(
         context: Context,
         file: ModelFile,
+        generation: Long,
         onFileProgress: (Long) -> Unit
     ) {
+        fun deletedMidDownload(): Boolean = generation != downloadGeneration
         val part = partFile(context, file)
         var existing = if (part.isFile) part.length() else 0L
         if (existing > file.maxBytes) {
@@ -248,12 +293,44 @@ object OfflineStt {
                 setRequestProperty("Range", "bytes=$existing-")
             }
         }
+        activeDownload = connection
+        // Cancelling the caller disconnects the socket so a
+        // blocked read stops now, not at the read timeout.
+        val cancelHandle = currentCoroutineContext()[Job]
+            ?.invokeOnCancellation {
+                try {
+                    connection.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
         try {
+            if (deletedMidDownload()) {
+                part.delete()
+                throw IllegalStateException("اتمسح أثناء التحميل.")
+            }
             val code = connection.responseCode
             // 416: the .part already holds the whole file.
             if (code == 416 && existing in file.minBytes..file.maxBytes) {
-                acceptPart(context, file)
+                val pinned = file.sha256
+                if (pinned != null &&
+                    !sha256(part).equals(pinned, ignoreCase = true)
+                ) {
+                    part.delete()
+                    throw IllegalStateException(
+                        "الملف اللي نزل مش سليم (البصمة مش مطابقة) فاتمسح، حمّله تاني."
+                    )
+                }
+                acceptPart(context, file, generation)
                 return
+            }
+            if (code == 416) {
+                // Range past the end but the .part is not a sane
+                // complete file: drop it so the next attempt starts
+                // clean instead of looping on 416 forever.
+                part.delete()
+                throw IllegalStateException(
+                    "التحميل القديم مكانش سليم فاتمسح، دوس تحميل تاني."
+                )
             }
             val append = existing > 0L &&
                 code == HttpURLConnection.HTTP_PARTIAL
@@ -276,8 +353,21 @@ object OfflineStt {
                     var lastReported = -1L
                     while (true) {
                         currentCoroutineContext().ensureActive()
+                        if (deletedMidDownload()) {
+                            throw IllegalStateException(
+                                "اتمسح أثناء التحميل."
+                            )
+                        }
                         val read = input.read(buffer)
                         if (read < 0) break
+                        if (downloaded + read > file.maxBytes) {
+                            // Hard cap while streaming: a wrong or
+                            // endless body must not fill the disk.
+                            part.delete()
+                            throw IllegalStateException(
+                                "الملف اللي نزل مش سليم فاتمسح، حمّله تاني."
+                            )
+                        }
                         output.write(buffer, 0, read)
                         downloaded += read
                         if (downloaded - lastReported >= 512 * 1024) {
@@ -316,14 +406,24 @@ object OfflineStt {
                     "الملف اللي نزل مش سليم (البصمة مش مطابقة) فاتمسح، حمّله تاني."
                 )
             }
-            acceptPart(context, file)
+            acceptPart(context, file, generation)
         } finally {
+            cancelHandle?.dispose()
+            if (activeDownload === connection) activeDownload = null
             connection.disconnect()
         }
     }
 
-    private fun acceptPart(context: Context, file: ModelFile) {
+    private fun acceptPart(
+        context: Context,
+        file: ModelFile,
+        generation: Long
+    ) {
         val part = partFile(context, file)
+        if (generation != downloadGeneration) {
+            part.delete()
+            throw IllegalStateException("اتمسح أثناء التحميل.")
+        }
         val target = modelFile(context, file)
         synchronized(sessionLock) { closeSessionLocked() }
         if (target.exists()) target.delete()
@@ -335,15 +435,31 @@ object OfflineStt {
 
     /**
      * Delete the downloaded model and any partial downloads.
-     * Call only while no download is running.
+     * Non-blocking and safe to call from the main thread (Settings
+     * does): the flag flips synchronously so [isDownloaded] is
+     * already false, any in-flight download is disconnected and
+     * aborted via the generation counter, and the session close +
+     * file removal run on a background dispatcher — closing the
+     * session may have to wait for a transcription holding
+     * [sessionLock], which must never freeze the UI.
      */
     fun deleteModel(context: Context) {
-        synchronized(sessionLock) { closeSessionLocked() }
-        for (file in MODEL_FILES) {
-            try {
-                modelFile(context, file).delete()
-                partFile(context, file).delete()
-            } catch (_: Exception) {
+        val appContext = context.applicationContext
+        deletedFlag = true
+        downloadGeneration++
+        try {
+            activeDownload?.disconnect()
+        } catch (_: Throwable) {
+        }
+        if (deletionJob?.isActive == true) return
+        deletionJob = deleteScope.async {
+            synchronized(sessionLock) { closeSessionLocked() }
+            for (file in MODEL_FILES) {
+                try {
+                    modelFile(appContext, file).delete()
+                    partFile(appContext, file).delete()
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -355,7 +471,7 @@ object OfflineStt {
     private fun closeSessionLocked() {
         try {
             session?.close()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         session = null
         pieces = null
@@ -388,20 +504,24 @@ object OfflineStt {
                 var rest = wav
                 while (rest.size > MAX_SEC * SAMPLE_RATE) {
                     val cut = quietCut(rest)
-                    decodeChunk(context, rest.copyOfRange(0, cut))
-                        ?.takeIf { it.isNotEmpty() }
-                        ?.let { parts.add(it) }
+                    // A failed chunk must not vanish silently and
+                    // leave a partial transcript looking complete:
+                    // fail the whole call so the caller falls back.
+                    val piece = decodeChunk(
+                        context, rest.copyOfRange(0, cut)
+                    ) ?: return@withContext null
+                    if (piece.isNotEmpty()) parts.add(piece)
                     rest = rest.copyOfRange(cut, rest.size)
                 }
                 if (rest.size > HOP * 2) {
-                    decodeChunk(context, rest)
-                        ?.takeIf { it.isNotEmpty() }
-                        ?.let { parts.add(it) }
+                    val piece = decodeChunk(context, rest)
+                        ?: return@withContext null
+                    if (piece.isNotEmpty()) parts.add(piece)
                 }
                 parts.joinToString(" ")
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 // A failed session is not retried in-place: drop it
                 // so the next attempt starts clean.
                 synchronized(sessionLock) { closeSessionLocked() }
@@ -478,7 +598,7 @@ object OfflineStt {
                 inputs.values.forEach {
                     try {
                         it.close()
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                     }
                 }
             }
@@ -488,22 +608,58 @@ object OfflineStt {
     private fun session(context: Context): OrtSession {
         session?.let { return it }
         val env = OrtEnvironment.getEnvironment()
-        val options = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(4)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        val file = modelFile(context, MODEL_FILES[0])
+        val created = try {
+            OrtSession.SessionOptions().use { options ->
+                options.setIntraOpNumThreads(4)
+                options.setOptimizationLevel(
+                    OrtSession.SessionOptions.OptLevel.ALL_OPT
+                )
+                env.createSession(file.absolutePath, options)
+            }
+        } catch (e: OrtException) {
+            // No published SHA-256 exists for this model (see
+            // ModelFile.sha256), so a same-size corrupt file cannot
+            // be told apart by hash and isDownloaded's size band
+            // would keep it forever. Delete it on session-load
+            // failure so Settings offers a fresh download instead
+            // of a permanent dead end. (Native Errors such as a
+            // missing .so are not caught here: the file is not at
+            // fault for those.)
+            try {
+                file.delete()
+            } catch (_: Throwable) {
+            }
+            throw e
         }
-        val created = env.createSession(
-            modelFile(context, MODEL_FILES[0]).absolutePath, options
-        )
         session = created
         return created
     }
 
     private fun pieces(context: Context): List<String> {
         pieces?.let { return it }
-        val bytes = modelFile(context, MODEL_FILES[1]).readBytes()
-        val parsed = parseSentencePieceModel(bytes)
-        require(parsed.isNotEmpty()) { "tokenizer.model has no pieces" }
+        val file = modelFile(context, MODEL_FILES[1])
+        val parsed = try {
+            parseSentencePieceModel(file.readBytes())
+                .also {
+                    require(it.isNotEmpty()) {
+                        "tokenizer.model has no pieces"
+                    }
+                }
+        } catch (e: Throwable) {
+            // Same-size corrupt tokenizer: delete it so the next
+            // download fetches a fresh copy instead of failing
+            // every transcription forever.
+            if (e is IllegalStateException ||
+                e is IllegalArgumentException
+            ) {
+                try {
+                    file.delete()
+                } catch (_: Throwable) {
+                }
+            }
+            throw e
+        }
         pieces = parsed
         return parsed
     }
@@ -552,15 +708,24 @@ object OfflineStt {
      * field 1 is the repeated SentencePiece message, whose field 1
      * is the piece string. Everything else is skipped by wire
      * type, so no protobuf library is needed for decode-only use.
+     *
+     * Bounds-checked: every length is validated against the bytes
+     * actually remaining and [pos] only moves forward, so a corrupt
+     * tokenizer throws instead of looping forever (a negative or
+     * overflowing length used to rewind the cursor).
      */
-    private fun parseSentencePieceModel(bytes: ByteArray): List<String> {
+    internal fun parseSentencePieceModel(bytes: ByteArray): List<String> {
         val pieces = ArrayList<String>()
         var pos = 0
+
+        fun corrupt(): Nothing =
+            throw IllegalStateException("corrupt tokenizer.model")
 
         fun readVarint(): Long {
             var result = 0L
             var shift = 0
-            while (pos < bytes.size) {
+            while (true) {
+                if (pos >= bytes.size || shift >= 64) corrupt()
                 val b = bytes[pos++].toInt() and 0xFF
                 result = result or ((b and 0x7F).toLong() shl shift)
                 if (b and 0x80 == 0) break
@@ -569,50 +734,64 @@ object OfflineStt {
             return result
         }
 
-        fun skipField(wireType: Int) {
+        fun readLength(limit: Int): Int {
+            val length = readVarint()
+            if (length < 0L || length > (limit - pos).toLong()) corrupt()
+            return length.toInt()
+        }
+
+        fun skipField(wireType: Int, limit: Int) {
             when (wireType) {
                 0 -> readVarint()
-                1 -> pos += 8
-                2 -> pos += readVarint().toInt()
-                5 -> pos += 4
-                else -> throw IllegalStateException(
-                    "bad protobuf wire type $wireType"
-                )
+                1 -> {
+                    if (limit - pos < 8) corrupt()
+                    pos += 8
+                }
+                2 -> pos += readLength(limit)
+                5 -> {
+                    if (limit - pos < 4) corrupt()
+                    pos += 4
+                }
+                else -> corrupt()
             }
+            if (pos > limit) corrupt()
         }
 
         while (pos < bytes.size) {
             val tag = readVarint()
             val field = (tag ushr 3).toInt()
             val wireType = (tag and 0x7).toInt()
+            if (field <= 0) corrupt()
             if (field == 1 && wireType == 2) {
-                val length = readVarint().toInt()
-                val end = min(bytes.size, pos + length)
+                val length = readLength(bytes.size)
+                val end = pos + length
                 var piece = ""
                 while (pos < end) {
                     val innerTag = readVarint()
                     val innerField = (innerTag ushr 3).toInt()
                     val innerWire = (innerTag and 0x7).toInt()
+                    if (innerField <= 0) corrupt()
                     if (innerField == 1 && innerWire == 2) {
-                        val pieceLength = readVarint().toInt()
+                        val pieceLength = readLength(end)
                         piece = String(
-                            bytes, pos,
-                            min(pieceLength, end - pos),
-                            Charsets.UTF_8
+                            bytes, pos, pieceLength, Charsets.UTF_8
                         )
                         pos += pieceLength
                     } else {
-                        skipField(innerWire)
+                        skipField(innerWire, end)
                     }
                 }
-                pos = end
+                if (pos != end) corrupt()
                 pieces.add(piece)
+                if (pieces.size > MAX_PIECES) corrupt()
             } else {
-                skipField(wireType)
+                skipField(wireType, bytes.size)
             }
         }
         return pieces
     }
+
+    private const val MAX_PIECES = 100_000
 
     // ---- NeMo log-mel preprocessor (reference onnx_infer.py) ----
 

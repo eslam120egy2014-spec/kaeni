@@ -10,12 +10,16 @@ import com.kaeni.assistant.model.ChatMessage
 import com.kaeni.assistant.model.KaeniSettings
 import com.kaeni.assistant.model.RobotMood
 import com.kaeni.assistant.util.ArabicText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.IOException
+import java.io.InputStream
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -54,12 +58,123 @@ object AiClient {
     private const val MAX_HISTORY_CHARS = 160
     private const val RATE_LIMIT_COOLDOWN_MS = 2 * 60_000L
 
+    /** Wrong/rejected key or unknown model: retrying every turn
+     *  only burns time; cool down long. Fixing the key/model
+     *  changes the cooldown key, and test requests bypass it. */
+    private const val AUTH_COOLDOWN_MS = 15 * 60_000L
+
+    /** Whole failover chain budget: three providers at
+     *  connect+read timeouts each used to stack past two minutes. */
+    private const val OVERALL_TIMEOUT_MS = 45_000L
+
+    /** Cap on an HTTP response body; replies are tiny JSON. */
+    private const val MAX_RESPONSE_BYTES = 1_000_000
+
     // Skip providers that just returned 429 so replies stay snappy instead of
     // wasting a round-trip on an exhausted key every single turn.
     private val providerCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val providerCooldownReason = ConcurrentHashMap<String, Int>()
 
     fun clearCooldowns() {
         providerCooldownUntilMs.clear()
+        providerCooldownReason.clear()
+    }
+
+    /**
+     * How long a target stays skipped after an HTTP error (pure,
+     * unit-tested). 0 = try again next turn.
+     */
+    internal fun httpCooldownMs(code: Int, body: String): Long = when {
+        code == 429 -> RATE_LIMIT_COOLDOWN_MS
+        code == 401 || code == 403 || code == 404 -> AUTH_COOLDOWN_MS
+        code == 400 && (body.contains("API key", ignoreCase = true) ||
+            body.contains("API_KEY_INVALID", ignoreCase = true)) ->
+            AUTH_COOLDOWN_MS
+        else -> 0L
+    }
+
+    private fun noteHttpError(key: String, code: Int, body: String) {
+        val cooldown = httpCooldownMs(code, body)
+        if (cooldown > 0L) {
+            providerCooldownUntilMs[key] =
+                System.currentTimeMillis() + cooldown
+            providerCooldownReason[key] = code
+        }
+    }
+
+    private fun noteSuccess(key: String) {
+        providerCooldownUntilMs.remove(key)
+        providerCooldownReason.remove(key)
+    }
+
+    private fun cooldownKeyFor(
+        baseUrl: String,
+        modelName: String,
+        apiKey: String
+    ): String =
+        baseUrl.trimEnd('/') + "|" +
+            modelName.trim().removePrefix("models/") + "|" +
+            apiKey.takeLast(6)
+
+    /**
+     * Identity for failover de-duplication (pure, unit-tested).
+     * Includes the model: the same base+key with a different model
+     * is a real alternative, not a duplicate.
+     */
+    internal fun brainDistinctKey(
+        provider: AiProvider,
+        baseUrl: String,
+        modelName: String,
+        apiKey: String
+    ): String =
+        provider.name + "|" + baseUrl.trimEnd('/') + "|" +
+            modelName.trim().removePrefix("models/") + "|" + apiKey
+
+    // -- Shared cooldown with GeminiVision (same Gemini key/model) --
+
+    private fun geminiCooldownKey(apiKey: String, model: String): String =
+        cooldownKeyFor(
+            AiProvider.GEMINI.defaultBaseUrl,
+            model.ifBlank { AiProvider.GEMINI.defaultModel },
+            sanitizeApiKey(apiKey)
+        )
+
+    /** Ms left on a vision target's cooldown, 0 when it may run. */
+    internal fun visionCooldownRemainingMs(
+        apiKey: String,
+        model: String
+    ): Long {
+        val until = providerCooldownUntilMs[
+            geminiCooldownKey(apiKey, model)
+        ] ?: return 0L
+        return (until - System.currentTimeMillis()).coerceAtLeast(0L)
+    }
+
+    internal fun noteVisionHttpError(
+        apiKey: String,
+        model: String,
+        code: Int,
+        body: String
+    ) = noteHttpError(geminiCooldownKey(apiKey, model), code, body)
+
+    internal fun noteVisionSuccess(apiKey: String, model: String) =
+        noteSuccess(geminiCooldownKey(apiKey, model))
+
+    /** Read a response body with a hard size cap (unit-tested). */
+    internal fun readCapped(input: InputStream, maxBytes: Int): String {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IOException("response too large")
+            }
+            out.write(buffer, 0, read)
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     fun sanitizeApiKey(raw: String): String {
@@ -77,7 +192,11 @@ object AiClient {
         val baseUrl: String
     ) {
         val cooldownKey: String
-            get() = "$baseUrl|$modelName|${apiKey.takeLast(6)}"
+            get() = cooldownKeyFor(
+                baseUrl.ifBlank { provider.defaultBaseUrl },
+                modelName.ifBlank { provider.defaultModel },
+                apiKey
+            )
     }
 
     /**
@@ -118,7 +237,9 @@ object AiClient {
                 baseUrl = KaeniSettings.OPENROUTER_BASE_URL
             )
         }
-        return targets.distinctBy { it.baseUrl.trimEnd('/') + "|" + it.apiKey }
+        return targets.distinctBy {
+            brainDistinctKey(it.provider, it.baseUrl, it.modelName, it.apiKey)
+        }
     }
 
     /** True when at least one online brain key is entered. */
@@ -140,12 +261,31 @@ object AiClient {
         }
 
         val now = System.currentTimeMillis()
-        // If all providers are cooling down, still try them (don't deadlock user tests).
+        val deadlineMs = now + OVERALL_TIMEOUT_MS
+        // Test requests (reportErrors) always try, so fixing a key
+        // in Settings can be verified at once. Normal turns skip
+        // cooling-down targets — including when there is only one
+        // provider: re-hitting an exhausted/wrong key every turn
+        // was the old behaviour this cooldown exists to prevent.
         val activeChain = if (reportErrors) {
             fullChain
         } else {
-            fullChain.filter { (providerCooldownUntilMs[it.cooldownKey] ?: 0L) <= now }
-                .ifEmpty { fullChain }
+            fullChain.filter {
+                (providerCooldownUntilMs[it.cooldownKey] ?: 0L) <= now
+            }
+        }
+        if (activeChain.isEmpty()) {
+            val sawLimit = fullChain.any {
+                providerCooldownReason[it.cooldownKey] == 429
+            }
+            return@withContext AiResult.Success(
+                reply = if (sawLimit) {
+                    "أنا تعبت شوية وخلصت طاقتي النهاردة يا صاحبي، جربني بعد شوية."
+                } else {
+                    "دماغي مش راضية تشتغل دلوقتي يا صاحبي، جربني كمان شوية."
+                },
+                mood = RobotMood.SLEEPY
+            )
         }
 
         // Short context = fewer tokens burned on every single request.
@@ -158,13 +298,41 @@ object AiClient {
         // Each provider is tried exactly once. No retry on the same
         // provider: a failed/limited key only burns more quota.
         for (target in activeChain) {
+            // Cancellation must stop the chain, never fall through
+            // to the next provider.
+            currentCoroutineContext().ensureActive()
+            val remainingMs = deadlineMs - System.currentTimeMillis()
+            if (remainingMs < 1_000L) {
+                lastError = AiResult.Error(
+                    "النموذج أخد وقت طويل في الرد، جرب تاني."
+                )
+                break
+            }
             try {
-                UsageCounter.record(counterName(target))
                 val raw = when (target.provider) {
-                    AiProvider.GEMINI -> callGemini(settings, target, recentHistory, userPrompt, batteryPercent, isCharging)
-                    AiProvider.OPENAI_COMPATIBLE -> callOpenAiCompatible(settings, target, recentHistory, userPrompt, batteryPercent = batteryPercent, isCharging = isCharging)
+                    AiProvider.GEMINI -> callGemini(
+                        settings, target, recentHistory, userPrompt,
+                        batteryPercent, isCharging,
+                        timeoutMs = remainingMs,
+                        // Counted when the provider actually
+                        // responds, not for attempts that never
+                        // left the phone.
+                        onResponse = {
+                            UsageCounter.record(counterName(target))
+                        }
+                    )
+                    AiProvider.OPENAI_COMPATIBLE -> callOpenAiCompatible(
+                        settings, target, recentHistory, userPrompt,
+                        batteryPercent = batteryPercent,
+                        isCharging = isCharging,
+                        timeoutMs = remainingMs,
+                        onResponse = {
+                            UsageCounter.record(counterName(target))
+                        }
+                    )
                 }
-                providerCooldownUntilMs.remove(target.cooldownKey)
+                currentCoroutineContext().ensureActive()
+                noteSuccess(target.cooldownKey)
                 val parsed = PhoneActionExecutor.parseTags(raw)
                 val cleaned = cleanForSpeech(parsed.cleanText)
                 if (cleaned.isBlank() && parsed.action == null) {
@@ -177,17 +345,20 @@ object AiClient {
                     action = if (settings.phoneActionsEnabled) parsed.action else null,
                     mood = parsed.mood
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: UnknownHostException) {
                 // No internet at all: rotating providers won't help.
+                return@withContext AiResult.Error("مفيش اتصال بالإنترنت دلوقتي.")
+            } catch (_: ConnectException) {
+                // Connection refused/unreachable: same early exit,
+                // the other providers share this network.
                 return@withContext AiResult.Error("مفيش اتصال بالإنترنت دلوقتي.")
             } catch (_: SocketTimeoutException) {
                 lastError = AiResult.Error("النموذج أخد وقت طويل في الرد، جرب تاني.")
             } catch (e: HttpStatusException) {
-                // 429 (limit): cool down briefly so next turns jump straight to a healthy brain.
-                if (e.code == 429) {
-                    sawLimit = true
-                    providerCooldownUntilMs[target.cooldownKey] = System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
-                }
+                if (e.code == 429) sawLimit = true
+                noteHttpError(target.cooldownKey, e.code, e.body)
                 lastError = AiResult.Error(mapHttpError(e.code, e.body))
             } catch (e: EmptyResponseException) {
                 lastError = AiResult.Error(e.userMessage)
@@ -254,23 +425,32 @@ object AiClient {
         target: BrainTarget
     ): AiResult = withContext(Dispatchers.IO) {
         try {
-            UsageCounter.record(counterName(target))
             val raw = callOpenAiCompatible(
                 settings, target, emptyList(),
                 "قولي أهلاً بالعامية المصرية في جملة قصيرة جداً.",
-                maxTokens = 32
+                maxTokens = 32,
+                onResponse = {
+                    UsageCounter.record(counterName(target))
+                }
             )
+            currentCoroutineContext().ensureActive()
+            noteSuccess(target.cooldownKey)
             val cleaned = cleanForSpeech(raw)
             if (cleaned.isBlank()) {
                 AiResult.Error("${target.name} رد فاضي، راجع اسم النموذج.")
             } else {
                 AiResult.Success(cleaned)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: UnknownHostException) {
+            AiResult.Error("مفيش نت، مقدرتش أوصل لـ ${target.name}.")
+        } catch (_: ConnectException) {
             AiResult.Error("مفيش نت، مقدرتش أوصل لـ ${target.name}.")
         } catch (_: SocketTimeoutException) {
             AiResult.Error("${target.name} أخد وقت طويل في الرد، جرب تاني.")
         } catch (e: HttpStatusException) {
+            noteHttpError(target.cooldownKey, e.code, e.body)
             AiResult.Error(
                 when (e.code) {
                     401, 403 -> "مفتاح ${target.name} غلط أو مرفوض (${e.code})."
@@ -304,8 +484,14 @@ object AiClient {
         val base = settings.baseUrl.trimEnd('/').ifBlank { AiProvider.GEMINI.defaultBaseUrl }
         val endpoint = "$base/v1beta/models?pageSize=100"
         try {
-            UsageCounter.record(UsageCounter.PROVIDER_GEMINI)
-            val text = getJson(endpoint, mapOf("x-goog-api-key" to key))
+            val text = getJson(
+                endpoint,
+                mapOf("x-goog-api-key" to key),
+                onResponse = {
+                    UsageCounter.record(UsageCounter.PROVIDER_GEMINI)
+                }
+            )
+            currentCoroutineContext().ensureActive()
             val arr = JSONObject(text).optJSONArray("models") ?: JSONArray()
             val list = mutableListOf<String>()
             for (i in 0 until arr.length()) {
@@ -348,11 +534,18 @@ object AiClient {
                 )
                 ModelsResult.Success(sorted.take(12))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: UnknownHostException) {
+            ModelsResult.Error("مفيش اتصال بالإنترنت دلوقتي.")
+        } catch (_: ConnectException) {
             ModelsResult.Error("مفيش اتصال بالإنترنت دلوقتي.")
         } catch (_: SocketTimeoutException) {
             ModelsResult.Error("الطلب أخد وقت طويل، جرب تاني.")
         } catch (e: HttpStatusException) {
+            noteHttpError(
+                cooldownKeyFor(base, settings.modelName, key), e.code, e.body
+            )
             ModelsResult.Error(mapHttpError(e.code, e.body))
         } catch (e: Exception) {
             ModelsResult.Error("مقدرتش أجيب النماذج: ${e.localizedMessage ?: "خطأ غير معروف"}")
@@ -365,7 +558,9 @@ object AiClient {
         history: List<ChatMessage>,
         userPrompt: String,
         batteryPercent: Int? = null,
-        isCharging: Boolean = false
+        isCharging: Boolean = false,
+        timeoutMs: Long = OVERALL_TIMEOUT_MS,
+        onResponse: () -> Unit = {}
     ): String {
         val base = target.baseUrl.trimEnd('/').ifBlank { AiProvider.GEMINI.defaultBaseUrl }
         val model = target.modelName.trim()
@@ -413,7 +608,9 @@ object AiClient {
         val responseText = postJson(
             urlStr = endpoint,
             headers = mapOf("x-goog-api-key" to target.apiKey),
-            payload = body.toString()
+            payload = body.toString(),
+            timeoutMs = timeoutMs,
+            onResponse = onResponse
         )
 
         val json = JSONObject(responseText)
@@ -456,7 +653,9 @@ object AiClient {
         userPrompt: String,
         maxTokens: Int = MAX_OUTPUT_TOKENS,
         batteryPercent: Int? = null,
-        isCharging: Boolean = false
+        isCharging: Boolean = false,
+        timeoutMs: Long = OVERALL_TIMEOUT_MS,
+        onResponse: () -> Unit = {}
     ): String {
         val base = target.baseUrl.trimEnd('/').ifBlank { AiProvider.OPENAI_COMPATIBLE.defaultBaseUrl }
         val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
@@ -500,7 +699,9 @@ object AiClient {
         val responseText = postJson(
             urlStr = endpoint,
             headers = headers,
-            payload = body.toString()
+            payload = body.toString(),
+            timeoutMs = timeoutMs,
+            onResponse = onResponse
         )
 
         val json = JSONObject(responseText)
@@ -515,27 +716,35 @@ object AiClient {
 
     private fun getJson(
         urlStr: String,
-        headers: Map<String, String>
+        headers: Map<String, String>,
+        timeoutMs: Long = OVERALL_TIMEOUT_MS,
+        onResponse: () -> Unit = {}
     ): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = CONNECT_TIMEOUT_MS
+                .coerceAtMost(timeoutMs.coerceAtLeast(1L).toInt())
             readTimeout = READ_TIMEOUT_MS
+                .coerceAtMost(timeoutMs.coerceAtLeast(1L).toInt())
             setRequestProperty("Accept", "application/json")
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
-        return readResponse(conn)
+        return readResponse(conn, onResponse)
     }
 
     private fun postJson(
         urlStr: String,
         headers: Map<String, String>,
-        payload: String
+        payload: String,
+        timeoutMs: Long = OVERALL_TIMEOUT_MS,
+        onResponse: () -> Unit = {}
     ): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = CONNECT_TIMEOUT_MS
+                .coerceAtMost(timeoutMs.coerceAtLeast(1L).toInt())
             readTimeout = READ_TIMEOUT_MS
+                .coerceAtMost(timeoutMs.coerceAtLeast(1L).toInt())
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             setRequestProperty("Accept", "application/json")
@@ -547,19 +756,29 @@ object AiClient {
                 os.write(payload.toByteArray(Charsets.UTF_8))
                 os.flush()
             }
-            readResponse(conn)
+            readResponse(conn, onResponse)
         } catch (e: Exception) {
             conn.disconnect()
             throw e
         }
     }
 
-    private fun readResponse(conn: HttpURLConnection): String {
+    private fun readResponse(
+        conn: HttpURLConnection,
+        onResponse: () -> Unit = {}
+    ): String {
         return try {
             val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            // The provider answered: this request really went out
+            // (usage counting hooks in here, not before sending).
+            onResponse()
+            val stream = if (code in 200..299) {
+                conn.inputStream
+            } else {
+                conn.errorStream
+            }
             val text = stream?.use { input ->
-                BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText()
+                readCapped(input, MAX_RESPONSE_BYTES)
             }.orEmpty()
 
             if (code !in 200..299) {

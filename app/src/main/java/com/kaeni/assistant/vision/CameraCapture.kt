@@ -25,6 +25,8 @@ import android.util.Size
 import android.view.Surface
 import android.view.WindowManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -57,6 +59,9 @@ object CameraCapture {
 
     /** Whole open → warm-up → still → close budget. */
     private const val CAPTURE_TIMEOUT_MS = 8_000L
+
+    /** Bounded wait for pending Camera2 callbacks after timeout/cancel. */
+    private const val SETTLE_GRACE_MS = 3_000L
 
     /** Long edge we aim for: enough to read a paper, cheap to upload. */
     private const val TARGET_LONG_EDGE = 1280
@@ -94,6 +99,31 @@ object CameraCapture {
      * background restriction, busy/absent camera, timeout, or any
      * Camera2 failure. All camera resources are closed before return.
      */
+    /**
+     * Tracks whether every pending Camera2 callback has resolved.
+     * The capture mutex must not be released while an openCamera /
+     * createCaptureSession callback is still outstanding: after a
+     * timeout the device can still arrive via onOpened, and a second
+     * capture starting then would fight over the same camera.
+     */
+    private class ResourceState {
+        val settled = CompletableDeferred<Unit>()
+        @Volatile var pendingOpen = false
+        @Volatile var pendingConfigure = false
+        @Volatile var deviceObtained = false
+        @Volatile var deviceClosed = false
+        @Volatile var finished = false
+
+        @Synchronized
+        fun maybeSettle() {
+            if (finished && !pendingOpen && !pendingConfigure &&
+                (!deviceObtained || deviceClosed)
+            ) {
+                settled.complete(Unit)
+            }
+        }
+    }
+
     suspend fun captureJpeg(context: Context): ByteArray? {
         val appContext = context.applicationContext
         if (appContext.checkSelfPermission(Manifest.permission.CAMERA) !=
@@ -102,22 +132,42 @@ object CameraCapture {
             return null
         }
         if (!captureMutex.tryLock()) return null
+        val state = ResourceState()
+        var raw: RawCapture? = null
         try {
-            val raw = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
-                captureRaw(appContext)
-            } ?: return null
-            // Decode/rotate/re-encode off the camera thread so the
-            // vision model sees upright pixels (EXIF orientation alone
-            // is not honoured by every pipeline).
-            return withContext(Dispatchers.Default) {
-                rotateUpright(raw.jpeg, raw.orientationDegrees)
+            raw = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
+                captureRaw(appContext, state)
+            }
+        } catch (e: CancellationException) {
+            // Wait (bounded) for the camera to actually close before
+            // releasing the mutex, even when the caller cancelled.
+            withContext(NonCancellable) {
+                withTimeoutOrNull(SETTLE_GRACE_MS) { state.settled.await() }
+            }
+            captureMutex.unlock()
+            throw e
+        } catch (_: Exception) {
+            raw = null
+        }
+        // Timeout or failure may leave an open/configure callback
+        // outstanding; hold the mutex until it settles (bounded, so a
+        // wedged HAL cannot lock captures forever).
+        withTimeoutOrNull(SETTLE_GRACE_MS) { state.settled.await() }
+        captureMutex.unlock()
+
+        val captured = raw ?: return null
+        // Decode/rotate/re-encode off the camera thread so the
+        // vision model sees upright pixels (EXIF orientation alone
+        // is not honoured by every pipeline). Outside the mutex:
+        // the camera is already closed by now.
+        return try {
+            withContext(Dispatchers.Default) {
+                rotateUpright(captured.jpeg, captured.orientationDegrees)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            return null
-        } finally {
-            captureMutex.unlock()
+            null
         }
     }
 
@@ -125,7 +175,7 @@ object CameraCapture {
     // overload of createCaptureSession, needed for minSdk 26.
     @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
-    private suspend fun captureRaw(context: Context): RawCapture? =
+    private suspend fun captureRaw(context: Context, state: ResourceState): RawCapture? =
         suspendCancellableCoroutine { cont ->
             val thread = HandlerThread("kaeni-camera").apply { start() }
             val handler = Handler(thread.looper)
@@ -161,14 +211,22 @@ object CameraCapture {
 
             fun finish(result: RawCapture?) {
                 if (!finished.compareAndSet(false, true)) return
+                state.finished = true
                 cleanup()
+                state.maybeSettle()
                 if (cont.isActive) cont.resume(result)
             }
 
             cont.invokeOnCancellation {
                 // Timeout or caller cancellation: close everything so
                 // the camera (and its privacy indicator) is released.
-                if (finished.compareAndSet(false, true)) cleanup()
+                // captureJpeg keeps the mutex until `state` settles,
+                // so a late onOpened cannot collide with a new capture.
+                if (finished.compareAndSet(false, true)) {
+                    state.finished = true
+                    cleanup()
+                    state.maybeSettle()
+                }
             }
 
             try {
@@ -276,25 +334,32 @@ object CameraCapture {
                     }
                 }
 
+                state.pendingOpen = true
                 manager.openCamera(
                     choice.cameraId,
                     object : CameraDevice.StateCallback() {
                         override fun onOpened(camera: CameraDevice) {
+                            state.pendingOpen = false
+                            state.deviceObtained = true
                             device = camera
                             if (finished.get()) {
                                 runCatching { camera.close() }
+                                state.maybeSettle()
                                 return
                             }
                             try {
+                                state.pendingConfigure = true
                                 camera.createCaptureSession(
                                     surfaces,
                                     object : CameraCaptureSession.StateCallback() {
                                         override fun onConfigured(
                                             captureSession: CameraCaptureSession
                                         ) {
+                                            state.pendingConfigure = false
                                             session = captureSession
                                             if (finished.get()) {
                                                 runCatching { captureSession.close() }
+                                                state.maybeSettle()
                                                 return
                                             }
                                             val dummy = previewSurface
@@ -386,6 +451,7 @@ object CameraCapture {
                                         override fun onConfigureFailed(
                                             captureSession: CameraCaptureSession
                                         ) {
+                                            state.pendingConfigure = false
                                             runCatching { captureSession.close() }
                                             finish(null)
                                         }
@@ -393,62 +459,126 @@ object CameraCapture {
                                     handler
                                 )
                             } catch (_: Exception) {
+                                state.pendingConfigure = false
                                 finish(null)
                             }
                         }
 
                         override fun onDisconnected(camera: CameraDevice) {
+                            state.deviceClosed = true
+                            state.pendingOpen = false
+                            state.pendingConfigure = false
                             runCatching { camera.close() }
                             finish(null)
+                            state.maybeSettle()
                         }
 
                         override fun onError(camera: CameraDevice, error: Int) {
                             // Includes ERROR_CAMERA_IN_USE and the
                             // background-access refusals.
+                            state.deviceClosed = true
+                            state.pendingOpen = false
+                            state.pendingConfigure = false
                             runCatching { camera.close() }
                             finish(null)
+                            state.maybeSettle()
+                        }
+
+                        override fun onClosed(camera: CameraDevice) {
+                            state.deviceClosed = true
+                            state.pendingOpen = false
+                            state.pendingConfigure = false
+                            state.maybeSettle()
                         }
                     },
                     handler
                 )
             } catch (_: SecurityException) {
+                state.pendingOpen = false
                 finish(null)
             } catch (_: CameraAccessException) {
+                state.pendingOpen = false
                 finish(null)
             } catch (_: Exception) {
+                state.pendingOpen = false
                 finish(null)
             }
         }
 
-    /** Rear camera first; smallest JPEG size that still reaches ~1280. */
+    /**
+     * Best rear camera by capability, or null. There is deliberately
+     * NO front-camera fallback: «إيه اللي قدامك» answered from the
+     * selfie camera would describe the wrong side of the phone
+     * without saying so. Among rear cameras, prefer a
+     * backward-compatible logical camera with preview sizes (AE/AF
+     * warm-up) and a fuller hardware level over the first id in the
+     * list, which on multi-camera phones can be a depth/auxiliary
+     * lens with poor stills.
+     */
     private fun chooseCamera(manager: CameraManager): CameraChoice? {
         val ids = runCatching { manager.cameraIdList }.getOrNull() ?: return null
-        var fallback: CameraChoice? = null
+        var best: CameraChoice? = null
+        var bestScore = Int.MIN_VALUE
         for (id in ids) {
             val chars = runCatching { manager.getCameraCharacteristics(id) }
                 .getOrNull() ?: continue
+            if (chars.get(CameraCharacteristics.LENS_FACING) !=
+                CameraCharacteristics.LENS_FACING_BACK
+            ) {
+                continue
+            }
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?: continue
             val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)
                 ?.filter { it.width > 0 && it.height > 0 }
                 .orEmpty()
             if (jpegSizes.isEmpty()) continue
-            val facing = chars.get(CameraCharacteristics.LENS_FACING)
-            val choice = CameraChoice(
-                cameraId = id,
-                jpegSize = pickJpegSize(jpegSizes),
-                previewSize = pickPreviewSize(
-                    map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
-                ),
-                sensorOrientation = chars.get(
-                    CameraCharacteristics.SENSOR_ORIENTATION
-                ) ?: 0,
-                isBackFacing = facing == CameraCharacteristics.LENS_FACING_BACK
+            val previewSize = pickPreviewSize(
+                map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
             )
-            if (choice.isBackFacing) return choice
-            if (fallback == null) fallback = choice
+            val capabilities = chars.get(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+            )?.toSet().orEmpty()
+            var score = 0
+            if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE
+                in capabilities
+            ) {
+                score += 4
+            }
+            if (previewSize != null) score += 2
+            if (jpegSizes.any {
+                    maxOf(it.width, it.height) in TARGET_LONG_EDGE..MAX_LONG_EDGE
+                }
+            ) {
+                score += 2
+            }
+            when (chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL,
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> score += 1
+                else -> Unit
+            }
+            // A depth-only auxiliary camera is a last resort.
+            if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT
+                in capabilities &&
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE
+                !in capabilities
+            ) {
+                score -= 4
+            }
+            if (score > bestScore) {
+                bestScore = score
+                best = CameraChoice(
+                    cameraId = id,
+                    jpegSize = pickJpegSize(jpegSizes),
+                    previewSize = previewSize,
+                    sensorOrientation = chars.get(
+                        CameraCharacteristics.SENSOR_ORIENTATION
+                    ) ?: 0,
+                    isBackFacing = true
+                )
+            }
         }
-        return fallback
+        return best
     }
 
     /**

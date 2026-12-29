@@ -55,8 +55,12 @@ object HabitStore {
 
     fun init(context: Context) {
         if (prefs == null) {
-            prefs = context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            synchronized(this) {
+                if (prefs == null) {
+                    prefs = context.applicationContext
+                        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                }
+            }
         }
     }
 
@@ -72,11 +76,27 @@ object HabitStore {
         prefs?.edit()?.putLong(KEY_LAST_SCREEN_OFF_MS, nowMs)?.apply()
     }
 
+    /**
+     * Last screen-off time, or 0 when none was ever recorded.
+     * Callers computing a sleep gap MUST treat 0 (and future
+     * timestamps) as "unknown", never as a huge gap — prefer
+     * [lastScreenOffMsOrNull].
+     */
     @Synchronized
-    fun lastScreenOffMs(): Long = prefs?.getLong(KEY_LAST_SCREEN_OFF_MS, 0L) ?: 0L
+    fun lastScreenOffMs(): Long =
+        (prefs?.all?.get(KEY_LAST_SCREEN_OFF_MS) as? Number)?.toLong() ?: 0L
+
+    /** Last screen-off time, or null when unknown/invalid. */
+    @Synchronized
+    fun lastScreenOffMsOrNull(): Long? {
+        val value = lastScreenOffMs()
+        val now = System.currentTimeMillis()
+        return value.takeIf { it in 1..now }
+    }
 
     @Synchronized
-    fun lastUnlockMs(): Long = prefs?.getLong(KEY_LAST_UNLOCK_MS, 0L) ?: 0L
+    fun lastUnlockMs(): Long =
+        (prefs?.all?.get(KEY_LAST_UNLOCK_MS) as? Number)?.toLong() ?: 0L
 
     /**
      * Record an unlock. Returns how long the screen had been off
@@ -89,7 +109,16 @@ object HabitStore {
         val screenOffAt = lastScreenOffMs()
         val gapMs = if (screenOffAt in 1 until nowMs) nowMs - screenOffAt else -1L
         prefs?.edit()?.putLong(KEY_LAST_UNLOCK_MS, nowMs)?.apply()
-        if (learningEnabled && gapMs >= MIN_SLEEP_GAP_MS) {
+        // A wake sample needs a plausible sleep: at least the
+        // user's morning-greeting sleep threshold (never below the
+        // 3h floor, so naps don't count) and at most MAX_SLEEP_GAP
+        // (an ancient screen-off stamp from when the service was
+        // not running is not a night's sleep).
+        val sampleThresholdMs = maxOf(
+            MIN_SLEEP_GAP_MS,
+            AssistantPrefs.morningMinSleepMinutes * 60_000L
+        )
+        if (learningEnabled && gapMs in sampleThresholdMs..MAX_SLEEP_GAP_MS) {
             val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
             val hour = cal.get(Calendar.HOUR_OF_DAY)
             if (hour in 3..13) {
@@ -104,8 +133,12 @@ object HabitStore {
 
     private fun addWakeSample(date: String, minuteOfDay: Int) {
         val samples = wakeSamples().toMutableList()
-        samples.removeAll { it.first == date }
+        // First qualifying unlock of the day wins: a later long
+        // screen-off the same day must not replace the real wake
+        // time with e.g. 11:00.
+        if (samples.any { it.first == date }) return
         samples.add(date to minuteOfDay)
+        samples.removeAll { !isRecentSampleDate(it.first) }
         while (samples.size > MAX_WAKE_SAMPLES) samples.removeAt(0)
         val arr = JSONArray()
         for ((d, m) in samples) {
@@ -116,21 +149,50 @@ object HabitStore {
 
     @Synchronized
     fun wakeSamples(): List<Pair<String, Int>> {
-        val raw = prefs?.getString(KEY_WAKE_MINUTES_JSON, "").orEmpty()
+        val store = prefs ?: return emptyList()
+        val raw = RawPrefsBackup.rawString(store, KEY_WAKE_MINUTES_JSON)
+            ?: return emptyList()
         if (raw.isBlank()) return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val date = obj.optString("d")
-                    val minute = obj.optInt("m", -1)
-                    if (date.isNotBlank() && minute in 0..1439) add(date to minute)
-                }
-            }
+        val arr = try {
+            JSONArray(raw)
         } catch (_: Exception) {
-            emptyList()
+            RawPrefsBackup.backupRaw(store, KEY_WAKE_MINUTES_JSON, raw)
+            return emptyList()
         }
+        var dropped = false
+        val seenDates = mutableSetOf<String>()
+        val parsed = buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i)
+                val date = obj?.optString("d").orEmpty()
+                val minute = obj?.optInt("m", -1) ?: -1
+                if (obj == null || date.isBlank() || minute !in 0..1439 ||
+                    !seenDates.add(date)
+                ) {
+                    dropped = true
+                    continue
+                }
+                add(date to minute)
+            }
+        }
+        if (dropped || parsed.size > MAX_WAKE_SAMPLES) {
+            RawPrefsBackup.backupRaw(store, KEY_WAKE_MINUTES_JSON, raw)
+        }
+        return parsed.takeLast(MAX_WAKE_SAMPLES)
+    }
+
+    /** Sample dates expire: only the last [SAMPLE_MAX_AGE_DAYS] count. */
+    private fun isRecentSampleDate(date: String): Boolean {
+        val parsed = try {
+            SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                isLenient = false
+            }.parse(date)?.time
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        val now = System.currentTimeMillis()
+        val ageMs = now - parsed
+        return ageMs >= -DAY_MS && ageMs <= SAMPLE_MAX_AGE_DAYS * DAY_MS
     }
 
     /**
@@ -140,7 +202,9 @@ object HabitStore {
     @Synchronized
     fun usualWakeMinute(): Int? {
         if (!learningEnabled) return null
-        val minutes = wakeSamples().map { it.second }.sorted()
+        val minutes = wakeSamples()
+            .filter { isRecentSampleDate(it.first) }
+            .map { it.second }.sorted()
         if (minutes.size < 3) return null
         return minutes[minutes.size / 2]
     }
@@ -190,7 +254,9 @@ object HabitStore {
             table.remove(victim)
         }
         saveQuestionTable(table)
-        return updated.count
+        // If the row itself was evicted by the cap, say so (0)
+        // instead of reporting a count that was not kept.
+        return if (table.any { it.key == key }) updated.count else 0
     }
 
     /** Remember the short reply Kaeni gave, for instant reuse later. */
@@ -223,6 +289,8 @@ object HabitStore {
         val row = questionTable().firstOrNull { it.key == key } ?: return null
         if (row.count < READY_REPLY_MIN_COUNT) return null
         if (row.lastReply.isBlank()) return null
+        // Future reply timestamps (clock moved back) are not fresh.
+        if (row.replyAtMs <= 0L || row.replyAtMs > nowMs) return null
         if (nowMs - row.replyAtMs > REPLY_MAX_AGE_MS) return null
         return row.lastReply
     }
@@ -232,7 +300,7 @@ object HabitStore {
     fun topQuestions(limit: Int = 5): List<RepeatedQuestion> =
         questionTable()
             .sortedWith(compareByDescending<QuestionRow> { it.count }.thenByDescending { it.lastAtMs })
-            .take(limit)
+            .take(limit.coerceAtLeast(0))
             .map { row ->
                 RepeatedQuestion(
                     question = row.display,
@@ -244,11 +312,15 @@ object HabitStore {
 
     @Synchronized
     fun clearAll() {
-        prefs?.edit()
-            ?.remove(KEY_WAKE_MINUTES_JSON)
-            ?.remove(KEY_QUESTIONS_JSON)
-            ?.remove(KEY_LAST_UNLOCK_MS)
-            ?.apply()
+        val store = prefs ?: return
+        val editor = store.edit()
+            .remove(KEY_WAKE_MINUTES_JSON)
+            .remove(KEY_QUESTIONS_JSON)
+            .remove(KEY_LAST_UNLOCK_MS)
+        RawPrefsBackup.removeBackups(editor, store, KEY_WAKE_MINUTES_JSON)
+        RawPrefsBackup.removeBackups(editor, store, KEY_QUESTIONS_JSON)
+        // Explicit erase is confirmed on disk, not fire-and-forget.
+        editor.commit()
         // last_screen_off stays: the morning greeting needs it to
         // avoid speaking after a two-minute screen-off, and it is a
         // single overwritten timestamp, not history.
@@ -267,15 +339,25 @@ object HabitStore {
     )
 
     private fun questionTable(): List<QuestionRow> {
-        val raw = prefs?.getString(KEY_QUESTIONS_JSON, "").orEmpty()
+        val store = prefs ?: return emptyList()
+        val raw = RawPrefsBackup.rawString(store, KEY_QUESTIONS_JSON)
+            ?: return emptyList()
         if (raw.isBlank()) return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val key = obj.optString("k")
-                    if (key.isBlank()) continue
+        val arr = try {
+            JSONArray(raw)
+        } catch (_: Exception) {
+            RawPrefsBackup.backupRaw(store, KEY_QUESTIONS_JSON, raw)
+            return emptyList()
+        }
+        var dropped = false
+        val parsed = buildList {
+            for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i)
+                    val key = obj?.optString("k").orEmpty()
+                    if (obj == null || key.isBlank()) {
+                        dropped = true
+                        continue
+                    }
                     val hours = mutableMapOf<Int, Int>()
                     val hoursObj = obj.optJSONObject("h")
                     if (hoursObj != null) {
@@ -290,20 +372,23 @@ object HabitStore {
                     }
                     add(
                         QuestionRow(
-                            key = key,
-                            display = obj.optString("q", key),
-                            count = obj.optInt("c", 0),
-                            lastAtMs = obj.optLong("at", 0L),
+                            key = key.take(MAX_QUESTION_CHARS),
+                            display = obj.optString("q", key)
+                                .take(MAX_QUESTION_CHARS),
+                            count = obj.optInt("c", 0).coerceAtLeast(0),
+                            lastAtMs = obj.optLong("at", 0L).coerceAtLeast(0L),
                             hours = hours,
-                            lastReply = obj.optString("r"),
-                            replyAtMs = obj.optLong("rat", 0L)
+                            lastReply = obj.optString("r")
+                                .take(MAX_CACHED_REPLY_CHARS),
+                            replyAtMs = obj.optLong("rat", 0L).coerceAtLeast(0L)
                         )
                     )
                 }
-            }
-        } catch (_: Exception) {
-            emptyList()
         }
+        if (dropped || parsed.size > MAX_QUESTIONS) {
+            RawPrefsBackup.backupRaw(store, KEY_QUESTIONS_JSON, raw)
+        }
+        return parsed.takeLast(MAX_QUESTIONS)
     }
 
     private fun saveQuestionTable(table: List<QuestionRow>) {
@@ -335,6 +420,11 @@ object HabitStore {
 
     /** Screen off at least this long before an unlock = sleep. */
     const val MIN_SLEEP_GAP_MS = 3L * 60L * 60L * 1000L
+
+    /** Longer than this is a stale stamp, not one night's sleep. */
+    private const val MAX_SLEEP_GAP_MS = 18L * 60L * 60L * 1000L
+    private const val DAY_MS = 24L * 60L * 60L * 1000L
+    private const val SAMPLE_MAX_AGE_DAYS = 30L
     private const val REPLY_MAX_AGE_MS = 30L * 24L * 60L * 60L * 1000L
 
     private val TIME_SENSITIVE_WORDS = listOf(

@@ -62,8 +62,8 @@ class WakeWordEngine(
 
     private class PhraseData(
         val file: File,
-        var templates: List<Array<FloatArray>> = emptyList(),
-        var threshold: Float = DEFAULT_THRESHOLD
+        @Volatile var templates: List<Array<FloatArray>> = emptyList(),
+        @Volatile var threshold: Float = DEFAULT_THRESHOLD
     )
 
     private val phrases: Map<WakePhrase, PhraseData> = mapOf(
@@ -77,10 +77,18 @@ class WakeWordEngine(
 
     @Volatile private var running = false
     @Volatile private var sensitivity: Float = DEFAULT_SENSITIVITY
-    private var thread: Thread? = null
-    private var recorder: AudioRecord? = null
+    @Volatile private var thread: Thread? = null
+    @Volatile private var recorder: AudioRecord? = null
+    // Bumped by every stop()/start()/enroll/clear. A detection or
+    // enrollment capture that started under an older generation must
+    // never detect, commit a sample, or resurrect cleared templates.
+    @Volatile private var generation = 0L
+    private val stateLock = Any()
+    // Serializes template load/save/clear/commit so a clear racing an
+    // enrollment cannot be undone by the enrollment saving afterwards.
+    private val dataLock = Any()
 
-    private var lastDetectionMs = 0L
+    @Volatile private var lastDetectionMs = 0L
 
     /** Total enrolled positive samples across both phrases. */
     val templateCount: Int get() = phrases.values.sumOf { it.templates.size }
@@ -105,48 +113,65 @@ class WakeWordEngine(
     }
 
     fun reloadTemplates() {
-        loadTemplates()
+        synchronized(dataLock) { loadTemplates() }
     }
 
-    @Synchronized
     fun start() {
-        if (running) return
-        if (templateCount == 0) {
-            onStatus("محتاج تسجل «يا كائني» أو كلمتك ٣ مرات من الإعدادات الأول")
-            return
-        }
-        running = true
-        thread = Thread({ detectionLoop() }, "kaeni-wake-word").apply {
-            isDaemon = true
-            start()
+        val gen: Long
+        synchronized(stateLock) {
+            val existing = thread
+            if (running && existing != null && existing.isAlive) return
+            // A dead detection thread must never leave `running` stuck
+            // true with nobody listening (the old silent-death bug).
+            running = false
+            thread = null
+            if (templateCount == 0) {
+                onStatusSafely(
+                    "محتاج تسجل «يا كائني» أو كلمتك ٣ مرات من الإعدادات الأول"
+                )
+                return
+            }
+            generation++
+            gen = generation
+            running = true
+            thread = Thread({ detectionLoop(gen) }, "kaeni-wake-word").apply {
+                isDaemon = true
+                start()
+            }
         }
         val negNote = if (negativeTemplateCount > 0) " (مع فلتر $negativeTemplateCount عينة غلط)" else ""
-        onStatus(
+        onStatusSafely(
             "بيسمع " + enrolledPhraseNames().joinToString(" أو ") { "«$it»" } +
                 " على الجهاز$negNote، والموبايل مفتوح أو مقفول"
         )
     }
 
-    @Synchronized
     fun stop() {
-        running = false
-        try {
-            recorder?.stop()
-        } catch (_: Exception) {
+        val rec: AudioRecord?
+        synchronized(stateLock) {
+            generation++
+            running = false
+            rec = recorder
+            recorder = null
+            thread = null
         }
-        try {
-            recorder?.release()
-        } catch (_: Exception) {
-        }
-        recorder = null
-        // Wait briefly for the detection thread to release the mic so
-        // enrollment / command listening never fight it for AudioRecord.
-        val t = thread
-        thread = null
-        if (t != null && t !== Thread.currentThread()) {
-            try { t.join(700L) } catch (_: InterruptedException) {}
-        }
+        // Stopping/releasing the recorder is what unblocks a capture
+        // thread parked in read(); the generation bump above makes
+        // sure that thread (even if it wakes up late, in MFCC/match)
+        // cannot detect or commit anything after this stop. We do not
+        // join on the caller's thread: stop() is called from the main
+        // thread and a long join froze the face, while 700 ms was too
+        // short to guarantee anything. Identity + generation guards
+        // make the late thread harmless instead.
+        try { rec?.stop() } catch (_: Exception) {}
+        try { rec?.release() } catch (_: Exception) {}
     }
+
+    private fun onStatusSafely(message: String) {
+        try { onStatus(message) } catch (_: Exception) {}
+    }
+
+    private fun isCurrent(gen: Long): Boolean = gen == generation
 
     /**
      * Record one enrollment sample of [phrase] (blocking; call off the
@@ -156,92 +181,155 @@ class WakeWordEngine(
     fun enrollOne(phrase: WakePhrase): String {
         val name = phraseName(phrase)
         stop()
-        val pcm = captureSpeechSegment(timeoutMs = ENROLL_TIMEOUT_MS)
+        val gen = generation
+        val pcm = captureSpeechSegment(timeoutMs = ENROLL_TIMEOUT_MS, gen = gen).pcm
             ?: return "مسمعتش حاجة واضحة، قرب من الموبايل وقول «$name» تاني"
+        if (!isCurrent(gen)) return "التسجيل اتلغى، جرب تاني"
         val features = Mfcc.extract(pcm)
         if (features.size < MIN_FEATURE_FRAMES) {
             return "الصوت قصير قوي، قول «$name» بوضوح وبهدوء"
         }
         val data = phrases.getValue(phrase)
-        val previousTemplates = data.templates
-        val previousThreshold = data.threshold
-        val updated = (data.templates + listOf(features)).takeLast(MAX_TEMPLATES)
-        data.templates = updated
-        data.threshold = calibrateThreshold(updated)
-        if (!saveTemplates(data)) {
-            // Never claim a sample was learned when it is not on disk:
-            // that is exactly how samples "disappeared after a while".
-            data.templates = previousTemplates
-            data.threshold = previousThreshold
-            return "العينة ما اتحفظتش على الموبايل، جرب تسجلها تاني"
-        }
-        return if (updated.size < RECOMMENDED_TEMPLATES) {
-            "اتسجلت عينة ${updated.size} من $RECOMMENDED_TEMPLATES لـ«$name»، سجل تاني بنفس صوتك الطبيعي"
-        } else {
-            "تمام، كائني اتعلم «$name» بصوتك (${updated.size} عينات). ناديه بيها والموبايل مفتوح أو مقفول"
+        synchronized(dataLock) {
+            // A clear/stop that landed while we were recording or
+            // extracting must win: never resurrect cleared samples.
+            if (!isCurrent(gen)) return "التسجيل اتلغى، جرب تاني"
+            val previousTemplates = data.templates
+            val previousThreshold = data.threshold
+            val updated = (data.templates + listOf(features)).takeLast(MAX_TEMPLATES)
+            data.templates = updated
+            data.threshold = calibrateThreshold(updated)
+            if (!saveTemplates(data)) {
+                // Never claim a sample was learned when it is not on disk:
+                // that is exactly how samples "disappeared after a while".
+                data.templates = previousTemplates
+                data.threshold = previousThreshold
+                return "العينة ما اتحفظتش على الموبايل، جرب تسجلها تاني"
+            }
+            return if (updated.size < RECOMMENDED_TEMPLATES) {
+                "اتسجلت عينة ${updated.size} من $RECOMMENDED_TEMPLATES لـ«$name»، سجل تاني بنفس صوتك الطبيعي"
+            } else {
+                "تمام، كائني اتعلم «$name» بصوتك (${updated.size} عينات). ناديه بيها والموبايل مفتوح أو مقفول"
+            }
         }
     }
 
     /** Record one negative (false-wake) sample to help reject similar words or TV noise. */
     fun enrollNegative(): String {
         stop()
-        val pcm = captureSpeechSegment(timeoutMs = ENROLL_TIMEOUT_MS)
+        val gen = generation
+        val pcm = captureSpeechSegment(timeoutMs = ENROLL_TIMEOUT_MS, gen = gen).pcm
             ?: return "مسمعتش حاجة واضحة، قول كلمة بتصحيه غلط وجرب تاني"
+        if (!isCurrent(gen)) return "التسجيل اتلغى، جرب تاني"
         val features = Mfcc.extract(pcm)
         if (features.size < MIN_FEATURE_FRAMES) {
             return "الصوت قصير قوي، جرب تقول الجملة اللي بتصحيه غلط تاني"
         }
-        val previous = negativeData.templates
-        val updated = (negativeData.templates + listOf(features)).takeLast(MAX_NEGATIVE_TEMPLATES)
-        negativeData.templates = updated
-        if (!saveTemplates(negativeData)) {
-            negativeData.templates = previous
-            return "عينة الرفض ما اتحفظتش على الموبايل، جرب تاني"
+        synchronized(dataLock) {
+            if (!isCurrent(gen)) return "التسجيل اتلغى، جرب تاني"
+            val previous = negativeData.templates
+            val updated = (negativeData.templates + listOf(features)).takeLast(MAX_NEGATIVE_TEMPLATES)
+            negativeData.templates = updated
+            if (!saveTemplates(negativeData)) {
+                negativeData.templates = previous
+                return "عينة الرفض ما اتحفظتش على الموبايل، جرب تاني"
+            }
+            return "تمام، ضفت عينة رفض (${updated.size}). مش هيصحى على الصوت الشبيه ده!"
         }
-        return "تمام، ضفت عينة رفض (${updated.size}). مش هيصحى على الصوت الشبيه ده!"
     }
 
     fun clearNegativeTemplates(): String {
         stop()
-        negativeData.templates = emptyList()
-        deleteTemplateFiles(negativeData)
-        return "اتمسحت عينات الرفض."
+        val deleted = synchronized(dataLock) {
+            negativeData.templates = emptyList()
+            deleteTemplateFiles(negativeData)
+        }
+        return if (deleted) {
+            "اتمسحت عينات الرفض."
+        } else {
+            "معرفتش أمسح عينات الرفض من الموبايل، جرب تاني"
+        }
     }
 
     fun clearTemplates(phrase: WakePhrase): String {
         val name = phraseName(phrase)
         stop()
         val data = phrases.getValue(phrase)
-        data.templates = emptyList()
-        data.threshold = DEFAULT_THRESHOLD
-        deleteTemplateFiles(data)
-        return "اتمسحت عينات «$name»، سجلها ٣ مرات من جديد لو عايزها"
+        val deleted = synchronized(dataLock) {
+            data.templates = emptyList()
+            data.threshold = DEFAULT_THRESHOLD
+            deleteTemplateFiles(data)
+        }
+        return if (deleted) {
+            "اتمسحت عينات «$name»، سجلها ٣ مرات من جديد لو عايزها"
+        } else {
+            "معرفتش أمسح عينات «$name» من الموبايل، جرب تاني"
+        }
     }
 
     // ---- Detection loop ----
 
-    private fun detectionLoop() {
+    private fun detectionLoop(gen: Long) {
         var confirmUntilMs = 0L
-        while (running) {
-            val pcm = captureSpeechSegment(timeoutMs = 0L) ?: break
-            if (!running) break
-            val features = Mfcc.extract(pcm)
-            if (features.size < MIN_FEATURE_FRAMES) continue
-            val decision = matchDecision(features)
-            val now = System.currentTimeMillis()
-            val confirmed = decision == WakeMatchPolicy.Decision.WAKE ||
-                (decision == WakeMatchPolicy.Decision.CONFIRM_NEEDED && now <= confirmUntilMs)
-            if (confirmed) {
-                if (now - lastDetectionMs > DETECTION_COOLDOWN_MS) {
-                    lastDetectionMs = now
-                    running = false
-                    onDetected()
-                    break
+        var consecutiveErrors = 0
+        while (running && isCurrent(gen)) {
+            try {
+                val outcome = captureSpeechSegment(timeoutMs = 0L, gen = gen)
+                if (!running || !isCurrent(gen)) break
+                val pcm = outcome.pcm
+                if (pcm == null) {
+                    if (outcome.recorderError) {
+                        // Mic revoked / busy / recorder died: back off
+                        // and retry instead of dying silently with
+                        // `running` still true, and never busy-spin.
+                        consecutiveErrors++
+                        if (consecutiveErrors == 3 || consecutiveErrors % 20 == 0) {
+                            onStatusSafely(
+                                "الميكروفون مش متاح دلوقتي للصحيان، هيحاول تاني لوحده"
+                            )
+                        }
+                        val backoffMs = minOf(
+                            500L shl minOf(consecutiveErrors - 1, 4),
+                            8_000L
+                        )
+                        try { Thread.sleep(backoffMs) } catch (_: InterruptedException) {}
+                    }
+                    continue
                 }
-            } else if (decision == WakeMatchPolicy.Decision.CONFIRM_NEEDED) {
-                // Borderline match (TV / similar word territory): only a
-                // second matching call within a few seconds wakes him.
-                confirmUntilMs = now + CONFIRM_WINDOW_MS
+                consecutiveErrors = 0
+                val features = Mfcc.extract(pcm)
+                if (features.size < MIN_FEATURE_FRAMES) continue
+                if (!running || !isCurrent(gen)) break
+                val decision = matchDecision(features)
+                val now = System.currentTimeMillis()
+                val confirmed = decision == WakeMatchPolicy.Decision.WAKE ||
+                    (decision == WakeMatchPolicy.Decision.CONFIRM_NEEDED && now <= confirmUntilMs)
+                if (confirmed) {
+                    if (now - lastDetectionMs > DETECTION_COOLDOWN_MS) {
+                        lastDetectionMs = now
+                        synchronized(stateLock) {
+                            if (!isCurrent(gen)) return
+                            running = false
+                            if (thread === Thread.currentThread()) thread = null
+                        }
+                        try { onDetected() } catch (_: Exception) {}
+                        break
+                    }
+                } else if (decision == WakeMatchPolicy.Decision.CONFIRM_NEEDED) {
+                    // Borderline match (TV / similar word territory): only a
+                    // second matching call within a few seconds wakes him.
+                    confirmUntilMs = now + CONFIRM_WINDOW_MS
+                }
+            } catch (_: Exception) {
+                if (!running || !isCurrent(gen)) break
+                consecutiveErrors++
+                try { Thread.sleep(500L) } catch (_: InterruptedException) {}
+            }
+        }
+        synchronized(stateLock) {
+            if (thread === Thread.currentThread()) {
+                thread = null
+                if (isCurrent(gen)) running = false
             }
         }
     }
@@ -261,7 +349,9 @@ class WakeWordEngine(
         phrase: WakePhrase
     ): WakeMatchPolicy.Decision {
         val data = phrases.getValue(phrase)
-        if (data.templates.isEmpty()) return WakeMatchPolicy.Decision.NONE
+        val templates = data.templates
+        val negativeTemplates = negativeData.templates
+        if (templates.isEmpty()) return WakeMatchPolicy.Decision.NONE
         val strictness = if (phrase == WakePhrase.CUSTOM && isShortPhrase(customPhraseName)) {
             SHORT_PHRASE_STRICTNESS
         } else {
@@ -273,7 +363,7 @@ class WakeWordEngine(
         val threshold = data.threshold * (0.78f + sensitivity * 0.22f) * strictness
         var hits = 0
         var best = Float.MAX_VALUE
-        for (template in data.templates) {
+        for (template in templates) {
             val ratio = features.size.toFloat() / template.size.toFloat()
             if (ratio < 0.55f || ratio > 1.7f) continue
             val distance = Dtw.distance(features, template)
@@ -281,7 +371,7 @@ class WakeWordEngine(
             if (distance <= threshold) hits++
         }
         var bestNeg = Float.MAX_VALUE
-        for (neg in negativeData.templates) {
+        for (neg in negativeTemplates) {
             val ratio = features.size.toFloat() / neg.size.toFloat()
             if (ratio < 0.45f || ratio > 2.2f) continue
             val d = Dtw.distance(features, neg)
@@ -290,7 +380,7 @@ class WakeWordEngine(
         return WakeMatchPolicy.decide(
             best = best,
             hits = hits,
-            templateCount = data.templates.size,
+            templateCount = templates.size,
             threshold = threshold,
             bestNegative = bestNeg
         )
@@ -316,20 +406,25 @@ class WakeWordEngine(
         return (median * 1.28f).coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
     }
 
+    private class CaptureOutcome(val pcm: FloatArray?, val recorderError: Boolean)
+
     /**
      * Capture one speech segment with an energy VAD.
      * timeoutMs = 0 means wait indefinitely (detection loop; stop()
-     * breaks it by releasing the recorder). Returns normalized PCM in
-     * [-1, 1], or null on timeout / recorder failure / stop.
+     * breaks it by releasing the recorder and bumping [gen]).
+     * A null pcm with recorderError=false is ordinary silence / a
+     * too-short noise / timeout; recorderError=true means the mic
+     * itself failed and the caller must back off, not spin or die.
      */
     @SuppressLint("MissingPermission") // caller checks RECORD_AUDIO first
-    private fun captureSpeechSegment(timeoutMs: Long): FloatArray? {
+    private fun captureSpeechSegment(timeoutMs: Long, gen: Long): CaptureOutcome {
+        fun stopped(): Boolean = !isCurrent(gen) || (timeoutMs == 0L && !running)
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        if (minBuffer <= 0) return null
+        if (minBuffer <= 0) return CaptureOutcome(null, recorderError = true)
         val bufferSize = max(minBuffer, CHUNK_SAMPLES * 4)
         val rec = try {
             AudioRecord(
@@ -340,36 +435,55 @@ class WakeWordEngine(
                 bufferSize
             )
         } catch (_: Exception) {
-            return null
+            return CaptureOutcome(null, recorderError = true)
         }
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
             try { rec.release() } catch (_: Exception) {}
-            return null
+            return CaptureOutcome(null, recorderError = true)
         }
-        recorder = rec
+        // Register under stateLock so a stop() racing recorder
+        // creation either sees this recorder (and stops it) or has
+        // already bumped the generation (and we never start it).
+        synchronized(stateLock) {
+            if (stopped()) {
+                try { rec.release() } catch (_: Exception) {}
+                return CaptureOutcome(null, recorderError = false)
+            }
+            recorder = rec
+        }
         val chunk = ShortArray(CHUNK_SAMPLES)
         val preRoll = ArrayDeque<FloatArray>()
         val segment = mutableListOf<Float>()
         var noiseFloor = INITIAL_NOISE_FLOOR
+        var noiseAtOnset = INITIAL_NOISE_FLOOR
         var inSpeech = false
         var speechSamples = 0
         var silenceChunks = 0
+        var consecutiveBadReads = 0
         val startedAt = System.currentTimeMillis()
         try {
             rec.startRecording()
+            if (stopped()) return CaptureOutcome(null, recorderError = false)
             while (true) {
-                if (!running && timeoutMs == 0L) return null
+                if (stopped()) return CaptureOutcome(null, recorderError = false)
                 if (timeoutMs > 0 && System.currentTimeMillis() - startedAt > timeoutMs) {
-                    return null
+                    return CaptureOutcome(null, recorderError = false)
                 }
                 val read = rec.read(chunk, 0, chunk.size)
                 if (read <= 0) {
-                    if (!running && timeoutMs == 0L) return null
+                    if (stopped()) return CaptureOutcome(null, recorderError = false)
+                    // Never busy-spin on a dead/busy recorder.
+                    consecutiveBadReads++
+                    if (consecutiveBadReads >= MAX_BAD_READS) {
+                        return CaptureOutcome(null, recorderError = true)
+                    }
+                    try { Thread.sleep(25L) } catch (_: InterruptedException) {}
                     continue
                 }
+                consecutiveBadReads = 0
                 val floats = FloatArray(read) { chunk[it] / 32768f }
                 val rms = sqrt(floats.sumOf { (it * it).toDouble() } / read).toFloat()
-                val speechThreshold = max(noiseFloor * SPEECH_RATIO, MIN_SPEECH_RMS)
+                val speechThreshold = WakeVadPolicy.speechThreshold(noiseFloor)
                 if (!inSpeech) {
                     // Track the room's noise floor only while quiet.
                     if (rms < speechThreshold) {
@@ -380,13 +494,14 @@ class WakeWordEngine(
                     while (preRoll.size > PRE_ROLL_CHUNKS) preRoll.removeFirst()
                     if (rms >= speechThreshold) {
                         inSpeech = true
+                        noiseAtOnset = noiseFloor
                         silenceChunks = 0
                         for (c in preRoll) segment.addAll(c.asIterable())
                         speechSamples = segment.size
                     }
                 } else {
                     segment.addAll(floats.asIterable())
-                    if (rms >= speechThreshold * 0.7f) {
+                    if (rms >= WakeVadPolicy.silenceThreshold(noiseAtOnset)) {
                         silenceChunks = 0
                         speechSamples = segment.size
                     } else {
@@ -396,16 +511,30 @@ class WakeWordEngine(
                     val ended = silenceChunks >= END_SILENCE_CHUNKS && longEnough
                     val tooLong = segment.size >= MAX_SEGMENT_SAMPLES
                     if (ended || tooLong) {
-                        return if (longEnough) segment.toFloatArray() else null
+                        if (!longEnough) return CaptureOutcome(null, recorderError = false)
+                        val pcm = segment.toFloatArray()
+                        val segmentRms = sqrt(
+                            pcm.sumOf { (it * it).toDouble() } / pcm.size
+                        ).toFloat()
+                        // SNR gate: constant room/TV noise that merely
+                        // crossed a capped threshold is not speech.
+                        // Rejecting it here also stops the noise floor
+                        // from being the only line of defence.
+                        if (!WakeVadPolicy.isSpeechSegment(segmentRms, noiseAtOnset)) {
+                            return CaptureOutcome(null, recorderError = false)
+                        }
+                        return CaptureOutcome(pcm, recorderError = false)
                     }
                 }
             }
         } catch (_: Exception) {
-            return null
+            return CaptureOutcome(null, recorderError = !stopped())
         } finally {
             try { rec.stop() } catch (_: Exception) {}
             try { rec.release() } catch (_: Exception) {}
-            if (recorder === rec) recorder = null
+            synchronized(stateLock) {
+                if (recorder === rec) recorder = null
+            }
         }
     }
 
@@ -420,21 +549,34 @@ class WakeWordEngine(
         File(appContext.filesDir, data.file.name + ".bak")
 
     private fun loadTemplates(data: PhraseData) {
-        val decoded = readTemplateFile(data.file)
-            ?: readTemplateFile(backupFile(data))?.also { restored ->
-                // Main file missing/corrupt but backup is good: restore
-                // it so enrolled samples survive a bad write or kill.
-                data.templates = restored.templates
-                data.threshold = restored.threshold
-                saveTemplates(data)
-            }
-        if (decoded == null) {
+        val main = readTemplateFile(data.file)
+        val backup = readTemplateFile(backupFile(data))
+        // A partially-corrupt main file (some templates decoded, tail
+        // lost) must not shadow a complete .bak: pick whichever copy
+        // actually holds more usable samples, preferring a complete
+        // file, then the main file, on ties.
+        val chosen = when {
+            main == null -> backup
+            backup == null -> main
+            backup.templates.size > main.templates.size -> backup
+            backup.templates.size == main.templates.size &&
+                backup.complete && !main.complete -> backup
+            else -> main
+        }
+        if (chosen == null) {
             data.templates = emptyList()
             data.threshold = DEFAULT_THRESHOLD
             return
         }
-        data.templates = decoded.templates
-        data.threshold = decoded.threshold.coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
+        data.templates = chosen.templates
+        data.threshold = chosen.threshold.coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
+        if (chosen === backup && chosen.templates.isNotEmpty()) {
+            // Restore the good copy over the damaged main file.
+            // saveTemplates only refreshes .bak from a complete main
+            // file, so this cannot overwrite the good backup with
+            // the partial main it is repairing.
+            saveTemplates(data)
+        }
     }
 
     private fun readTemplateFile(file: File): WakeTemplateCodec.Decoded? {
@@ -452,16 +594,25 @@ class WakeWordEngine(
      * samples if the rename failed or the process died in between),
      * then read back and verify the count actually landed on disk.
      */
-    private fun saveTemplates(data: PhraseData): Boolean {
-        val tmp = File(appContext.filesDir, data.file.name + ".tmp")
-        return try {
+    private fun saveTemplates(data: PhraseData): Boolean = synchronized(dataLock) {
+        // Unique temp per save: a single shared .tmp let concurrent
+        // saves/clears clobber each other mid-write.
+        val tmp = File(
+            appContext.filesDir,
+            data.file.name + "." + System.nanoTime() + ".tmp"
+        )
+        try {
             val bytes = WakeTemplateCodec.encode(data.threshold, data.templates)
             FileOutputStream(tmp).use { out ->
                 out.write(bytes)
                 out.flush()
                 out.channel.force(true)
             }
-            if (data.file.exists() && readTemplateFile(data.file) != null) {
+            // Only a complete main file may become the backup; copying
+            // a partial main over a good .bak destroyed the last
+            // intact copy of the user's samples.
+            val existing = if (data.file.exists()) readTemplateFile(data.file) else null
+            if (existing != null && existing.complete && existing.templates.isNotEmpty()) {
                 try {
                     Files.copy(
                         data.file.toPath(), backupFile(data).toPath(),
@@ -483,21 +634,34 @@ class WakeWordEngine(
                 )
             }
             val verified = readTemplateFile(data.file)
-            verified != null && verified.templates.size == data.templates.size
+            verified != null && verified.complete &&
+                verified.templates.size == data.templates.size
         } catch (_: Exception) {
-            try { tmp.delete() } catch (_: Exception) {}
             false
+        } finally {
+            try { if (tmp.exists()) tmp.delete() } catch (_: Exception) {}
         }
     }
 
-    private fun deleteTemplateFiles(data: PhraseData) {
-        for (f in listOf(
-            data.file,
-            backupFile(data),
-            File(appContext.filesDir, data.file.name + ".tmp")
-        )) {
-            try { if (f.exists()) f.delete() } catch (_: Exception) {}
+    /** True only when every copy is actually gone from disk. */
+    private fun deleteTemplateFiles(data: PhraseData): Boolean {
+        val targets = mutableListOf(data.file, backupFile(data))
+        try {
+            appContext.filesDir.listFiles { f ->
+                f.name.startsWith(data.file.name + ".") && f.name.endsWith(".tmp")
+            }?.let { targets.addAll(it) }
+        } catch (_: Exception) {
         }
+        var allGone = true
+        for (f in targets) {
+            try {
+                if (f.exists() && !f.delete()) allGone = false
+            } catch (_: Exception) {
+                allGone = false
+            }
+            if (f.exists()) allGone = false
+        }
+        return allGone
     }
 
     companion object {
@@ -520,10 +684,9 @@ class WakeWordEngine(
         private const val MIN_FEATURE_FRAMES = 22
         private const val MAX_FEATURE_FRAMES = 400
         private const val ENROLL_TIMEOUT_MS = 8_000L
+        private const val MAX_BAD_READS = 20 // ~0.5 s of dead reads
         private const val DETECTION_COOLDOWN_MS = 2_500L
         private const val INITIAL_NOISE_FLOOR = 0.004f
-        private const val MIN_SPEECH_RMS = 0.012f
-        private const val SPEECH_RATIO = 3.2f
         private const val DEFAULT_SENSITIVITY = 0.55f
         private const val DEFAULT_THRESHOLD = 3.0f
         private const val MIN_THRESHOLD = 2.2f
@@ -541,7 +704,13 @@ internal object WakeTemplateCodec {
     const val MAGIC = 0x4B41454E // "KAEN"
     private const val MAX_FEATURE_FRAMES = 400
 
-    data class Decoded(val threshold: Float, val templates: List<Array<FloatArray>>)
+    data class Decoded(
+        val threshold: Float,
+        val templates: List<Array<FloatArray>>,
+        /** False when the tail was truncated/corrupt: usable, but a
+         *  complete backup holding at least as many samples wins. */
+        val complete: Boolean = true
+    )
 
     fun encode(threshold: Float, templates: List<Array<FloatArray>>): ByteArray {
         val buffer = ByteArrayOutputStream()
@@ -565,7 +734,8 @@ internal object WakeTemplateCodec {
             DataInputStream(ByteArrayInputStream(bytes)).use { input ->
                 if (input.readInt() != MAGIC) return null
                 val threshold = input.readFloat()
-                val count = input.readInt().coerceIn(0, maxTemplates)
+                val rawCount = input.readInt()
+                val count = rawCount.coerceIn(0, maxTemplates)
                 val loaded = mutableListOf<Array<FloatArray>>()
                 try {
                     for (i in 0 until count) {
@@ -579,7 +749,13 @@ internal object WakeTemplateCodec {
                 } catch (_: Exception) {
                     // Keep whatever decoded cleanly before the damage.
                 }
-                Decoded(threshold, loaded)
+                Decoded(
+                    threshold = threshold,
+                    templates = loaded,
+                    complete = rawCount in 0..maxTemplates &&
+                        loaded.size == count &&
+                        threshold.isFinite()
+                )
             }
         } catch (_: Exception) {
             null
@@ -619,6 +795,26 @@ internal object WakeMatchPolicy {
             else -> Decision.NONE
         }
     }
+}
+
+/** Pure VAD thresholds (unit-testable). */
+internal object WakeVadPolicy {
+    private const val MIN_SPEECH_RMS = 0.012f
+    private const val SPEECH_RATIO = 3.2f
+    // Cap the onset threshold: in a loud room noiseFloor*3.2 grew
+    // past normal speech level and the engine went deaf. The SNR
+    // gate below, not an ever-rising threshold, rejects the noise.
+    private const val MAX_SPEECH_RMS = 0.09f
+    private const val SNR_RATIO = 1.35f
+
+    fun speechThreshold(noiseFloor: Float): Float =
+        max(noiseFloor * SPEECH_RATIO, MIN_SPEECH_RMS).coerceAtMost(MAX_SPEECH_RMS)
+
+    fun silenceThreshold(noiseFloor: Float): Float =
+        max(noiseFloor * 1.4f, MIN_SPEECH_RMS * 0.7f)
+
+    fun isSpeechSegment(segmentRms: Float, noiseFloor: Float): Boolean =
+        segmentRms >= max(MIN_SPEECH_RMS * 0.8f, noiseFloor * SNR_RATIO)
 }
 
 /** MFCC features: 12 cepstral coefficients + their deltas, per-utterance normalized. */
@@ -784,7 +980,11 @@ internal object Mfcc {
 internal object Dtw {
     fun distance(a: Array<FloatArray>, b: Array<FloatArray>): Float {
         if (a.isEmpty() || b.isEmpty()) return Float.MAX_VALUE
-        val band = max(8, max(a.size, b.size) / 4)
+        // The band must at least cover the length difference: with
+        // band = max/4 a 1.7x length ratio (allowed by the caller's
+        // 0.55..1.7 filter) could never reach the endpoint and DTW
+        // returned MAX_VALUE for a genuine call said slower/faster.
+        val band = max(8, kotlin.math.abs(a.size - b.size) + max(a.size, b.size) / 4)
         var previous = FloatArray(b.size + 1) { Float.MAX_VALUE }
         var current = FloatArray(b.size + 1) { Float.MAX_VALUE }
         previous[0] = 0f
@@ -810,7 +1010,7 @@ internal object Dtw {
 
     private fun euclidean(a: FloatArray, b: FloatArray): Float {
         var sum = 0f
-        for (i in a.indices) {
+        for (i in 0 until min(a.size, b.size)) {
             // Deltas (second half) weigh less than the cepstra themselves.
             val weight = if (i < a.size / 2) 1f else 0.45f
             val d = a[i] - b[i]

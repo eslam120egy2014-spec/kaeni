@@ -29,10 +29,15 @@ import java.util.Locale
  *   to any server by this class. What a caller does with the
  *   returned text is the caller's responsibility — callers must
  *   treat it as private on-screen content and must not upload it.
- * - Password fields are always skipped by [readScreenText].
+ * - Password fields AND their whole subtree are skipped by
+ *   [readScreenText], and known sensitive apps (banking, wallets,
+ *   authenticators, password managers, system credential UI) are
+ *   not read at all.
  * - [clickWhatsAppSend] refuses to act unless WhatsApp itself is
  *   the foreground app, so it can never press a «Send» button in
- *   some other app by mistake.
+ *   some other app by mistake. Callers should use the overload
+ *   that also verifies the chat title and/or the draft text, so a
+ *   chat that opened on the wrong person is never sent to.
  *
  * The companion functions are safe to call when the service is off:
  * they simply return `false` / `""`. Call them from the main
@@ -72,7 +77,10 @@ class KaeniAccessibilityService : AccessibilityService() {
      * Finds WhatsApp's send button in the current window and clicks
      * it. Returns true only if a click was actually performed.
      */
-    private fun clickWhatsAppSendInternal(): Boolean {
+    private fun clickWhatsAppSendInternal(
+        expectedTitle: String?,
+        expectedDraft: String?
+    ): Boolean {
         val root = try {
             rootInActiveWindow
         } catch (_: Exception) {
@@ -90,6 +98,12 @@ class KaeniAccessibilityService : AccessibilityService() {
             val queue = ArrayDeque<AccessibilityNodeInfo>()
             queue.addLast(root)
             var visited = 0
+            // Verification evidence gathered during the same walk:
+            // visible texts (chat title lives among them) and the
+            // editable draft. Checked BEFORE any click below.
+            val visibleTexts = mutableListOf<String>()
+            val editableTexts = mutableListOf<String>()
+            var sendCandidates = 0
             // First exact-label match, kept as a fallback while we
             // keep looking for the stronger view-id match.
             var labelMatch: AccessibilityNodeInfo? = null
@@ -98,11 +112,14 @@ class KaeniAccessibilityService : AccessibilityService() {
                 val node = queue.removeFirst()
                 visited++
 
-                if (node.isVisibleToUser && node.isEnabled) {
-                    if (isSendViewId(node)) {
-                        if (clickNodeOrAncestor(node, obtained)) return true
-                    } else if (labelMatch == null && isSendLabel(node)) {
-                        labelMatch = node
+                if (node.isVisibleToUser) {
+                    node.text?.toString()?.takeIf { it.isNotBlank() }?.let {
+                        visibleTexts += it
+                        if (node.isEditable) editableTexts += it
+                    }
+                    if (node.isEnabled && (isSendViewId(node) || isSendLabel(node))) {
+                        sendCandidates++
+                        if (labelMatch == null) labelMatch = node
                     }
                 }
 
@@ -119,6 +136,27 @@ class KaeniAccessibilityService : AccessibilityService() {
                 }
             }
 
+            // Exactly one send button, in the verified chat, with
+            // the expected draft: anything else is a refusal, not
+            // a guess. (WhatsApp shows Send only with a non-empty
+            // draft, so an empty editable also refuses.)
+            if (sendCandidates != 1) return false
+            if (!expectedTitle.isNullOrBlank()) {
+                val wanted = normalizeForCompare(expectedTitle)
+                val titleSeen = visibleTexts.any {
+                    normalizeForCompare(it) == wanted
+                }
+                if (!titleSeen) return false
+            }
+            if (!expectedDraft.isNullOrBlank()) {
+                val wanted = normalizeForCompare(expectedDraft)
+                val draftSeen = editableTexts.any {
+                    normalizeForCompare(it) == wanted
+                }
+                if (!draftSeen) return false
+            } else if (editableTexts.none { it.isNotBlank() }) {
+                return false
+            }
             val fallback = labelMatch ?: return false
             return clickNodeOrAncestor(fallback, obtained)
         } catch (_: Exception) {
@@ -140,6 +178,11 @@ class KaeniAccessibilityService : AccessibilityService() {
             null
         } ?: return ""
 
+        // Never read credential/banking/wallet screens aloud, even
+        // on an explicit «اقرا الشاشة»: the text would be spoken
+        // (and could be overheard) with no way to un-say it.
+        if (isSensitivePackage(root.packageName?.toString())) return ""
+
         val obtained = mutableListOf(root)
         try {
             val result = StringBuilder()
@@ -154,8 +197,11 @@ class KaeniAccessibilityService : AccessibilityService() {
                 visited++
 
                 // Never read password fields, and only read what is
-                // actually visible to the user right now.
-                if (!node.isPassword && node.isVisibleToUser) {
+                // actually visible to the user right now. A password
+                // node's children are not even queued below: the
+                // field's subtree can carry the secret in a child.
+                if (node.isPassword) continue
+                if (node.isVisibleToUser) {
                     val raw = node.text?.toString()?.takeIf { it.isNotBlank() }
                         ?: node.contentDescription?.toString()
                     val line = raw
@@ -192,6 +238,15 @@ class KaeniAccessibilityService : AccessibilityService() {
         } finally {
             recycleAll(obtained)
         }
+    }
+
+    private fun normalizeForCompare(text: String): String =
+        com.kaeni.assistant.util.ArabicText.normalize(text)
+
+    private fun isSensitivePackage(packageName: String?): Boolean {
+        val pkg = packageName?.lowercase(Locale.ROOT) ?: return true
+        if (pkg in SENSITIVE_PACKAGES) return true
+        return SENSITIVE_PACKAGE_HINTS.any { pkg.contains(it) }
     }
 
     /** WhatsApp's send button carries view id `…:id/send`. */
@@ -268,7 +323,18 @@ class KaeniAccessibilityService : AccessibilityService() {
          * button is found. Never types or edits the message itself.
          */
         fun clickWhatsAppSend(): Boolean =
-            instance?.clickWhatsAppSendInternal() ?: false
+            instance?.clickWhatsAppSendInternal(null, null) ?: false
+
+        /**
+         * Verified variant: presses Send only when WhatsApp is in
+         * the foreground, exactly one send button exists, a visible
+         * title equals [expectedTitle] (when given) and the editable
+         * draft equals [expectedDraft] (when given). This is the
+         * overload auto-send should use: it cannot send a prepared
+         * message to a different chat that happened to open.
+         */
+        fun clickWhatsAppSend(expectedTitle: String?, expectedDraft: String?): Boolean =
+            instance?.clickWhatsAppSendInternal(expectedTitle, expectedDraft) ?: false
 
         /**
          * Visible text of the current screen (max [MAX_TEXT_CHARS]
@@ -280,6 +346,19 @@ class KaeniAccessibilityService : AccessibilityService() {
             instance?.readScreenTextInternal() ?: ""
 
         private val WHATSAPP_PACKAGES = setOf("com.whatsapp", "com.whatsapp.w4b")
+
+        /** Screens [readScreenText] refuses outright. */
+        private val SENSITIVE_PACKAGES = setOf(
+            "com.android.systemui",
+            "com.google.android.apps.authenticator2",
+            "com.azure.authenticator",
+            "com.authy.authy"
+        )
+        private val SENSITIVE_PACKAGE_HINTS = listOf(
+            "bank", "wallet", "authenticator", "password",
+            "bitwarden", "1password", "lastpass", "keepass",
+            "instapay", "vodafone.cash", "orange.cash", "etisalat.cash"
+        )
 
         private val SEND_LABELS = setOf(
             "send",

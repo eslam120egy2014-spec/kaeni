@@ -43,14 +43,21 @@ object FocusManager {
     @Volatile
     private var breakSession: Boolean = false
 
+    @Synchronized
     fun init(context: Context) {
-        if (prefs == null) {
-            prefs = context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            startMs = prefs?.getLong(KEY_START_MS, 0L) ?: 0L
-            endMs = prefs?.getLong(KEY_END_MS, 0L) ?: 0L
-            breakSession = prefs?.getBoolean(KEY_IS_BREAK, false) ?: false
+        if (prefs != null) return
+        prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (startMs > 0L || endMs > 0L) {
+            // A session was started before init (race between the app
+            // and service entry points): keep it and persist it,
+            // instead of clobbering it with stale stored values.
+            persistSession()
+            return
         }
+        startMs = prefs?.getLong(KEY_START_MS, 0L) ?: 0L
+        endMs = prefs?.getLong(KEY_END_MS, 0L) ?: 0L
+        breakSession = prefs?.getBoolean(KEY_IS_BREAK, false) ?: false
     }
 
     @Synchronized
@@ -70,11 +77,30 @@ object FocusManager {
         persistSession()
     }
 
-    fun isActive(): Boolean = endMs > 0L && startMs > 0L
+    /** A stored session exists (possibly already finished). */
+    private fun hasSession(): Boolean = endMs > 0L && startMs > 0L
+
+    /**
+     * True only while the session is actually running. An expired
+     * session is NOT active; it stays stored until
+     * [checkAndConsumeCompletion] consumes it exactly once, so
+     * callers that gate a ticker on [isActive] should also check
+     * [hasPendingCompletion] once at startup or the completion
+     * announcement for a session that ended while the process was
+     * dead would never be spoken.
+     */
+    @Synchronized
+    fun isActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        hasSession() && nowMs < endMs
+
+    /** Session finished but its completion was not consumed yet. */
+    @Synchronized
+    fun hasPendingCompletion(nowMs: Long = System.currentTimeMillis()): Boolean =
+        hasSession() && nowMs >= endMs
 
     @Synchronized
     fun snapshot(nowMs: Long = System.currentTimeMillis()): Snapshot {
-        if (!isActive()) {
+        if (!hasSession() || nowMs >= endMs) {
             return Snapshot(active = false, progress = 0f, remainingLabel = "", isBreak = false)
         }
         val total = (endMs - startMs).coerceAtLeast(1L)
@@ -96,16 +122,16 @@ object FocusManager {
     fun checkAndConsumeCompletion(
         nowMs: Long = System.currentTimeMillis()
     ): Pair<Boolean, Int>? {
-        if (!isActive() || nowMs < endMs) return null
+        if (!hasSession() || nowMs < endMs) return null
         val wasBreak = breakSession
         stop()
-        val count = if (wasBreak) completedToday() else incrementCompletedToday()
+        val count = if (wasBreak) completedToday(nowMs) else incrementCompletedToday(nowMs)
         return wasBreak to count
     }
 
     @Synchronized
-    fun completedToday(): Int {
-        val today = todayKey()
+    fun completedToday(nowMs: Long = System.currentTimeMillis()): Int {
+        val today = todayKey(nowMs)
         val storedDate = prefs?.getString(KEY_COMPLETED_DATE, "") ?: ""
         if (storedDate != today) return 0
         return prefs?.getInt(KEY_COMPLETED_COUNT, 0) ?: 0
@@ -114,24 +140,29 @@ object FocusManager {
     fun remainingSpoken(nowMs: Long = System.currentTimeMillis()): String {
         val snap = snapshot(nowMs)
         if (!snap.active) {
-            return "مفيش جلسة تركيز شغالة دلوقتي يا صاحبي. قولي «ركز معايا ٢٥ دقيقة» وأبدأ معاك."
+            return if (hasPendingCompletion(nowMs)) {
+                "الجلسة خلصت يا صاحبي، عاش عليك!"
+            } else {
+                "مفيش جلسة تركيز شغالة دلوقتي يا صاحبي. قولي «ركز معايا ٢٥ دقيقة» وأبدأ معاك."
+            }
         }
         val remainingMs = (endMs - nowMs).coerceAtLeast(0L)
         val minutes = (remainingMs / 60_000L).toInt()
         val seconds = ((remainingMs % 60_000L) / 1000L).toInt()
         val label = if (snap.isBreak) "الراحة" else "جلسة التركيز"
         return if (minutes > 0) {
-            "فاضل $minutes دقيقة" + if (seconds > 0) " و$seconds ثانية" else "" +
+            "فاضل $minutes دقيقة" +
+                (if (seconds > 0) " و$seconds ثانية" else "") +
                 " على $label يا صاحبي."
         } else {
             "فاضل $seconds ثانية على $label يا صاحبي."
         }
     }
 
-    private fun incrementCompletedToday(): Int {
-        val next = completedToday() + 1
+    private fun incrementCompletedToday(nowMs: Long): Int {
+        val next = completedToday(nowMs) + 1
         prefs?.edit()
-            ?.putString(KEY_COMPLETED_DATE, todayKey())
+            ?.putString(KEY_COMPLETED_DATE, todayKey(nowMs))
             ?.putInt(KEY_COMPLETED_COUNT, next)
             ?.apply()
         return next
@@ -145,8 +176,8 @@ object FocusManager {
             ?.apply()
     }
 
-    private fun todayKey(): String =
-        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(System.currentTimeMillis())
+    private fun todayKey(nowMs: Long): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(nowMs)
 
     private fun formatRemaining(remainingMs: Long): String {
         val totalSeconds = (remainingMs / 1000L).coerceAtLeast(0L)

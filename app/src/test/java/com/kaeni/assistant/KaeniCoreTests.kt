@@ -149,7 +149,7 @@ class KaeniCoreTests {
         FocusManager.stop()
         val t0 = 1_000_000L
         FocusManager.start(minutes = 10, isBreak = false, nowMs = t0)
-        assertTrue(FocusManager.isActive())
+        assertTrue(FocusManager.isActive(nowMs = t0 + 60_000L))
         val mid = FocusManager.snapshot(nowMs = t0 + 5 * 60_000L)
         assertEquals(0.5f, mid.progress, 0.01f)
         assertEquals("05:00", mid.remainingLabel)
@@ -157,7 +157,7 @@ class KaeniCoreTests {
         val done = FocusManager.checkAndConsumeCompletion(nowMs = t0 + 10 * 60_000L)
         assertNotNull(done)
         assertFalse(done!!.first)
-        assertFalse(FocusManager.isActive())
+        assertFalse(FocusManager.isActive(nowMs = t0 + 11 * 60_000L))
     }
 
     @Test

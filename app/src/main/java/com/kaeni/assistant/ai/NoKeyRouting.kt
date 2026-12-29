@@ -1,5 +1,7 @@
 package com.kaeni.assistant.ai
 
+import kotlinx.coroutines.sync.Mutex
+
 /**
  * Pure routing for "zero keys" mode, unit-tested.
  *
@@ -10,6 +12,16 @@ package com.kaeni.assistant.ai
  * only brain the user has when there is no key.
  */
 object NoKeyRouting {
+
+    /**
+     * Serialises the two on-device engines. Both brains hold this
+     * gate for the whole ask and close the other engine before
+     * loading their own, so the 1.5B and the MediaPipe engine are
+     * never alive at the same time on a 6–8 GB phone — not even
+     * when two asks race (each used to close an other that had not
+     * loaded yet, then both loaded).
+     */
+    internal val engineGate = Mutex()
 
     enum class Brain { MASRY, SMALL }
 

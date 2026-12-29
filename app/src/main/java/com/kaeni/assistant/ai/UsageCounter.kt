@@ -38,7 +38,12 @@ object UsageCounter {
         }
     }
 
-    /** Call right before every real HTTP request to a provider. */
+    /**
+     * Call when a provider actually responds to a request.
+     * Callers hook this into the HTTP response, not the attempt,
+     * so requests that never left the phone (no network, cancelled
+     * before sending) are not counted as quota burn.
+     */
     @Synchronized
     fun record(providerName: String) {
         val p = prefs ?: return

@@ -3,12 +3,13 @@ package com.kaeni.assistant.ai
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.IOException
-import java.io.InputStreamReader
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -42,6 +43,9 @@ object GeminiVision {
     // far above that is not our capture; refuse it instead of paying
     // to upload (and tokenise) a multi-megabyte image.
     private const val MAX_JPEG_BYTES = 5_000_000
+
+    /** Cap on the JSON reply body; descriptions are tiny. */
+    private const val MAX_RESPONSE_BYTES = 1_000_000
 
     private const val DEFAULT_QUESTION = "اوصف اللي قدامك باختصار."
 
@@ -90,6 +94,14 @@ object GeminiVision {
             return@withContext failure("اسم نموذج Gemini مش مظبوط، راجعه من الإعدادات.")
         }
         val asked = question.trim().ifBlank { DEFAULT_QUESTION }
+        // Shared cooldown with AiClient chat: a key/model that just
+        // hit 429 (or was rejected) is not re-uploaded an image
+        // every turn.
+        if (AiClient.visionCooldownRemainingMs(key, modelId) > 0L) {
+            return@withContext failure(
+                "خلصت حد استخدام Gemini المؤقت، استنى شوية وجرب تاني."
+            )
+        }
 
         val body = JSONObject().apply {
             put(
@@ -147,18 +159,27 @@ object GeminiVision {
             "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
 
         try {
-            // Counted like every other Gemini request so Settings shows
-            // the real burn; no-op until UsageCounter.init ran.
-            UsageCounter.record(UsageCounter.PROVIDER_GEMINI)
-            val responseText = postJson(endpoint, key, body.toString())
+            // Counted when Gemini actually responds (like every
+            // other Gemini request) so Settings shows the real
+            // burn, not attempts that never left the phone.
+            val responseText = postJson(endpoint, key, body.toString()) {
+                UsageCounter.record(UsageCounter.PROVIDER_GEMINI)
+            }
+            currentCoroutineContext().ensureActive()
+            AiClient.noteVisionSuccess(key, modelId)
             parseReply(responseText)
         } catch (e: CancellationException) {
             throw e
         } catch (_: UnknownHostException) {
             failure("مفيش اتصال بالإنترنت دلوقتي، مقدرتش أشوف الصورة.")
+        } catch (_: ConnectException) {
+            failure("مفيش اتصال بالإنترنت دلوقتي، مقدرتش أشوف الصورة.")
         } catch (_: SocketTimeoutException) {
             failure("النموذج أخد وقت طويل في الرد على الصورة، جرب تاني.")
         } catch (e: HttpStatusException) {
+            // 429/auth failures cool this key+model down for both
+            // vision and chat instead of retrying every turn.
+            AiClient.noteVisionHttpError(key, modelId, e.code, e.body)
             failure(mapHttpError(e.code, e.body))
         } catch (_: IOException) {
             failure("حصلت مشكلة في الاتصال وأنا ببعت الصورة، جرب تاني.")
@@ -217,7 +238,12 @@ object GeminiVision {
         return Result.success(cleaned)
     }
 
-    private fun postJson(urlStr: String, apiKey: String, payload: String): String {
+    private fun postJson(
+        urlStr: String,
+        apiKey: String,
+        payload: String,
+        onResponse: () -> Unit = {}
+    ): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = CONNECT_TIMEOUT_MS
@@ -233,9 +259,10 @@ object GeminiVision {
                 os.flush()
             }
             val code = conn.responseCode
+            onResponse()
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.use { input ->
-                BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText()
+                AiClient.readCapped(input, MAX_RESPONSE_BYTES)
             }.orEmpty()
             if (code !in 200..299) throw HttpStatusException(code, text)
             text

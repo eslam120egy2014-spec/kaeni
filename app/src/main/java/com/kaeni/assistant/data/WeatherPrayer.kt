@@ -39,6 +39,7 @@ object WeatherPrayer {
 
     private const val PREFS_NAME = "kaeni_weather_prayer"
     private const val CONNECT_TIMEOUT_MS = 8_000
+    private const val MAX_HTTP_BODY_CHARS = 256 * 1024
     private const val READ_TIMEOUT_MS = 10_000
 
     // Weather younger than this is served straight from cache: the
@@ -55,10 +56,18 @@ object WeatherPrayer {
 
     fun init(context: Context) {
         if (prefs == null) {
-            prefs = context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            synchronized(this) {
+                if (prefs == null) {
+                    prefs = context.applicationContext
+                        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                }
+            }
         }
     }
+
+    private fun validCoordinates(lat: Double, lon: Double): Boolean =
+        lat.isFinite() && lat in -90.0..90.0 &&
+            lon.isFinite() && lon in -180.0..180.0
 
     // ----------------------------------------------------------------
     // Public spoken answers
@@ -76,9 +85,18 @@ object WeatherPrayer {
         lon: Double = DEFAULT_LON,
         cityName: String = DEFAULT_CITY
     ): String {
+        if (!validCoordinates(lat, lon)) {
+            return "الموقع المحفوظ عندي مش صحيح، راجع خط العرض والطول في الإعدادات."
+        }
+        val now = System.currentTimeMillis()
         val cached = latestCachedWeather(lat, lon)
-        if (cached != null &&
-            System.currentTimeMillis() - cached.fetchedAtMs < WEATHER_FRESH_MS
+        // Fresh means: fetched minutes ago AND on today's date AND
+        // not future-dated. Yesterday 23:50 data asked about at
+        // 00:10 must not present yesterday's high/low as today's.
+        val cacheAgeMs = cached?.let { now - it.fetchedAtMs }
+        if (cached != null && cacheAgeMs != null &&
+            cacheAgeMs in 0 until WEATHER_FRESH_MS &&
+            dateKey(cached.fetchedAtMs) == dateKey(now)
         ) {
             return describeWeather(cached, cityName)
         }
@@ -87,7 +105,9 @@ object WeatherPrayer {
             cacheWeather(lat, lon, fresh)
             return describeWeather(fresh, cityName)
         }
-        if (cached != null) {
+        if (cached != null && cacheAgeMs != null &&
+            cacheAgeMs <= CACHE_MAX_AGE_MS
+        ) {
             return "النت مش شغال دلوقتي، فدي آخر بيانات طقس عندي " +
                 "من ${staleWhen(cached.fetchedAtMs)} وممكن تكون اتغيرت. " +
                 describeWeather(cached, cityName)
@@ -105,6 +125,9 @@ object WeatherPrayer {
         lat: Double = DEFAULT_LAT,
         lon: Double = DEFAULT_LON
     ): String {
+        if (!validCoordinates(lat, lon)) {
+            return "الموقع المحفوظ عندي مش صحيح، راجع خط العرض والطول في الإعدادات."
+        }
         val (day, staleNote) = prayerDay(lat, lon)
             ?: return "مش قادر أوصل لمواقيت الصلاة دلوقتي، النت مش شغال " +
                 "ومفيش مواقيت محفوظة عندي من قبل."
@@ -116,7 +139,14 @@ object WeatherPrayer {
         if (parts.isEmpty()) {
             return "مواقيت الصلاة اللي وصلتني ناقصة، جرّب تاني كمان شوية."
         }
-        return staleNote + "مواقيت الصلاة النهاردة: " +
+        // A previous day's schedule is never called "today", even
+        // with the stale note in front of it.
+        val dayLabel = if (day.dateKey == dateKey(System.currentTimeMillis())) {
+            "النهاردة"
+        } else {
+            "يوم ${day.dateKey}"
+        }
+        return staleNote + "مواقيت الصلاة $dayLabel: " +
             parts.joinToString("، ") + "."
     }
 
@@ -130,17 +160,23 @@ object WeatherPrayer {
         lat: Double = DEFAULT_LAT,
         lon: Double = DEFAULT_LON
     ): String {
+        if (!validCoordinates(lat, lon)) {
+            return "الموقع المحفوظ عندي مش صحيح، راجع خط العرض والطول في الإعدادات."
+        }
         val (day, staleNote) = prayerDay(lat, lon)
             ?: return "مش قادر أوصل لمواقيت الصلاة دلوقتي، النت مش شغال " +
                 "ومفيش مواقيت محفوظة عندي من قبل."
         val nowMs = System.currentTimeMillis()
-        val todayStart = startOfTodayMs()
 
         // Candidates: today's five prayers, then tomorrow's Fajr
-        // approximated from today's Fajr time.
+        // approximated from today's Fajr time. Each wall-clock time
+        // is built with Calendar on its local date (not
+        // midnight + minutes, and not +24h), so DST transition days
+        // keep the correct local prayer time.
         data class Candidate(
             val prayer: Prayer,
             val atMs: Long,
+            val minutesOfDay: Int,
             val tomorrowApprox: Boolean
         )
 
@@ -148,12 +184,15 @@ object WeatherPrayer {
         for (prayer in PRAYERS) {
             if (prayer.key == "Sunrise") continue
             val minutes = day.minutes[prayer.key] ?: continue
-            candidates += Candidate(prayer, todayStart + minutes * 60_000L, false)
+            candidates += Candidate(
+                prayer, wallClockMs(nowMs, minutes, addDays = 0), minutes, false
+            )
         }
         day.minutes["Fajr"]?.let { fajr ->
             candidates += Candidate(
                 PRAYERS.first { it.key == "Fajr" },
-                todayStart + 24 * 60 * 60_000L + fajr * 60_000L,
+                wallClockMs(nowMs, fajr, addDays = 1),
+                fajr,
                 tomorrowApprox = true
             )
         }
@@ -161,12 +200,18 @@ object WeatherPrayer {
             return "مواقيت الصلاة اللي وصلتني ناقصة، جرّب تاني كمان شوية."
         }
 
+        // Chronological order, whatever order the cache held.
         // A prayer whose minute has just started counts as "now",
-        // not as already missed.
-        val next = candidates.firstOrNull { it.atMs >= nowMs - 59_999L }
-            ?: candidates.last()
+        // not as already missed; a long-past prayer is never
+        // reported as "now" (no last-candidate fallback).
+        val next = candidates
+            .sortedBy { it.atMs }
+            .firstOrNull { it.atMs >= nowMs - 59_999L }
+            ?: return staleNote +
+                "مواقيت الصلاة اللي عندي ناقصة ومش قادر أحدد الصلاة الجاية، " +
+                "جرّب تاني كمان شوية."
         val remainingSec = ((next.atMs - nowMs) / 1000L).toInt()
-        val clock = clock12(((next.atMs - todayStart) / 60_000L).toInt() % (24 * 60))
+        val clock = clock12(next.minutesOfDay)
         val period = periodSuffix(next.prayer)
 
         if (remainingSec <= 0) {
@@ -180,7 +225,7 @@ object WeatherPrayer {
         }
         return if (next.tomorrowApprox) {
             staleNote + "الصلاة الجاية الفجر بكرة حوالي الساعة $clock$period، " +
-                "فاضل عليها $left. وده توقيت تقريبي من جدول النهاردة، " +
+                "فاضل عليها $left. وده توقيت تقريبي من آخر جدول عندي، " +
                 "ممكن يفرق دقيقة."
         } else {
             staleNote + "الصلاة الجاية ${next.prayer.arabicName} " +
@@ -230,7 +275,10 @@ object WeatherPrayer {
             cachePrayerDay(lat, lon, fresh)
             return fresh to ""
         }
-        val stale = latestCachedPrayerDay(lat, lon) ?: return null
+        val stale = latestCachedPrayerDay(lat, lon)
+            ?.takeIf {
+                System.currentTimeMillis() - it.fetchedAtMs <= CACHE_MAX_AGE_MS
+            } ?: return null
         val note = "النت مش شغال دلوقتي، فدي مواقيت محفوظة عندي " +
             "من ${staleWhen(stale.fetchedAtMs)} وممكن تفرق دقايق عن النهاردة. "
         return stale to note
@@ -242,8 +290,15 @@ object WeatherPrayer {
         todayKey: String
     ): PrayerDay? {
         // Aladhan wants DD-MM-YYYY in the path; method 5 is the
-        // Egyptian General Authority of Survey.
-        val apiDate = SimpleDateFormat("dd-MM-yyyy", Locale.US).format(Date())
+        // Egyptian General Authority of Survey. Derived from
+        // todayKey (not a fresh Date()) so crossing midnight
+        // mid-fetch cannot cache tomorrow's times under today.
+        val parts = todayKey.split("-")
+        val apiDate = if (parts.size == 3) {
+            "${parts[2]}-${parts[1]}-${parts[0]}"
+        } else {
+            SimpleDateFormat("dd-MM-yyyy", Locale.US).format(Date())
+        }
         val url = "https://api.aladhan.com/v1/timings/$apiDate" +
             "?latitude=${coord(lat)}&longitude=${coord(lon)}&method=5"
         val root = httpGetJson(url) ?: return null
@@ -301,33 +356,46 @@ object WeatherPrayer {
         if (!current.has("temperature_2m") || current.isNull("temperature_2m")) {
             return null
         }
+        // Every numeric field is finiteness/range-checked: a
+        // malformed reply ("temperature_2m": "hot") must degrade to
+        // cache/no-data, never NaN into roundToInt() or the cache.
+        val tempC = current.optDouble("temperature_2m")
+            .takeIf { it.isFinite() && it in -90.0..60.0 } ?: return null
         val daily = root.optJSONObject("daily")
         fun dailyFirst(field: String): Double? {
             val array = daily?.optJSONArray(field) ?: return null
             if (array.length() == 0 || array.isNull(0)) return null
-            return array.optDouble(0).takeUnless { it.isNaN() }
+            return array.optDouble(0).takeIf { it.isFinite() }
         }
+        fun optionalDouble(field: String): Double? =
+            if (current.has(field) && !current.isNull(field)) {
+                current.optDouble(field).takeIf { it.isFinite() }
+            } else {
+                null
+            }
         return WeatherData(
-            tempC = current.optDouble("temperature_2m"),
-            feelsLikeC = current.optDouble(
-                "apparent_temperature", current.optDouble("temperature_2m")
-            ),
-            humidityPct = if (current.has("relative_humidity_2m") &&
-                !current.isNull("relative_humidity_2m")
-            ) current.optDouble("relative_humidity_2m").roundToInt() else null,
-            windKmh = if (current.has("wind_speed_10m") &&
-                !current.isNull("wind_speed_10m")
-            ) current.optDouble("wind_speed_10m") else null,
+            tempC = tempC,
+            feelsLikeC = optionalDouble("apparent_temperature")
+                ?.takeIf { it in -90.0..60.0 } ?: tempC,
+            humidityPct = optionalDouble("relative_humidity_2m")
+                ?.takeIf { it in 0.0..100.0 }?.roundToInt(),
+            windKmh = optionalDouble("wind_speed_10m")
+                ?.takeIf { it in 0.0..500.0 },
             weatherCode = current.optInt("weather_code", -1),
-            highC = dailyFirst("temperature_2m_max"),
-            lowC = dailyFirst("temperature_2m_min"),
+            highC = dailyFirst("temperature_2m_max")
+                ?.takeIf { it in -90.0..60.0 },
+            lowC = dailyFirst("temperature_2m_min")
+                ?.takeIf { it in -90.0..60.0 },
             rainChancePct = dailyFirst("precipitation_probability_max")
-                ?.roundToInt(),
+                ?.takeIf { it in 0.0..100.0 }?.roundToInt(),
             fetchedAtMs = System.currentTimeMillis()
         )
     }
 
     private fun describeWeather(data: WeatherData, cityName: String): String {
+        if (!data.tempC.isFinite() || !data.feelsLikeC.isFinite()) {
+            return "بيانات الطقس اللي عندي مش سليمة، جرّب تاني كمان شوية."
+        }
         val city = cityName.trim().ifBlank { DEFAULT_CITY }
         val sb = StringBuilder()
         sb.append("الطقس في $city دلوقتي: الحرارة ${data.tempC.roundToInt()} درجة")
@@ -336,11 +404,11 @@ object WeatherPrayer {
         }
         sb.append("، والجو ${weatherDescription(data.weatherCode)}")
         data.humidityPct?.let { sb.append("، والرطوبة $it%") }
-        data.windKmh?.let {
+        data.windKmh?.takeIf { it.isFinite() }?.let {
             sb.append("، وسرعة الرياح ${it.roundToInt()} كيلومتر في الساعة")
         }
         sb.append(".")
-        if (data.highC != null && data.lowC != null) {
+        if (data.highC?.isFinite() == true && data.lowC?.isFinite() == true) {
             sb.append(
                 " العظمى النهاردة ${data.highC.roundToInt()}" +
                     " والصغرى ${data.lowC.roundToInt()}."
@@ -393,16 +461,27 @@ object WeatherPrayer {
 
     private fun cacheWeather(lat: Double, lon: Double, data: WeatherData) {
         val store = prefs ?: return
-        val json = JSONObject()
-            .put("tempC", data.tempC)
-            .put("feelsLikeC", data.feelsLikeC)
-            .put("weatherCode", data.weatherCode)
-            .put("fetchedAtMs", data.fetchedAtMs)
-        data.humidityPct?.let { json.put("humidityPct", it) }
-        data.windKmh?.let { json.put("windKmh", it) }
-        data.highC?.let { json.put("highC", it) }
-        data.lowC?.let { json.put("lowC", it) }
-        data.rainChancePct?.let { json.put("rainChancePct", it) }
+        // JSONObject.put(Double) throws on NaN/Infinity; a cache
+        // write must never crash the spoken answer.
+        if (!data.tempC.isFinite() || !data.feelsLikeC.isFinite()) return
+        val json = try {
+            val obj = JSONObject()
+                .put("tempC", data.tempC)
+                .put("feelsLikeC", data.feelsLikeC)
+                .put("weatherCode", data.weatherCode)
+                .put("fetchedAtMs", data.fetchedAtMs)
+            data.humidityPct?.let { obj.put("humidityPct", it) }
+            data.windKmh?.takeIf { it.isFinite() }
+                ?.let { obj.put("windKmh", it) }
+            data.highC?.takeIf { it.isFinite() }
+                ?.let { obj.put("highC", it) }
+            data.lowC?.takeIf { it.isFinite() }
+                ?.let { obj.put("lowC", it) }
+            data.rainChancePct?.let { obj.put("rainChancePct", it) }
+            obj
+        } catch (_: Exception) {
+            return
+        }
         val key = cacheKey("weather", lat, lon, dateKey(data.fetchedAtMs))
         store.edit().putString(key, json.toString()).apply()
         pruneCache(store)
@@ -416,20 +495,40 @@ object WeatherPrayer {
             if (!key.startsWith(prefix) || value !is String) continue
             val parsed = try {
                 val json = JSONObject(value)
-                WeatherData(
-                    tempC = json.getDouble("tempC"),
-                    feelsLikeC = json.optDouble("feelsLikeC", json.getDouble("tempC")),
-                    humidityPct = if (json.has("humidityPct"))
-                        json.optInt("humidityPct") else null,
-                    windKmh = if (json.has("windKmh"))
-                        json.optDouble("windKmh") else null,
-                    weatherCode = json.optInt("weatherCode", -1),
-                    highC = if (json.has("highC")) json.optDouble("highC") else null,
-                    lowC = if (json.has("lowC")) json.optDouble("lowC") else null,
-                    rainChancePct = if (json.has("rainChancePct"))
-                        json.optInt("rainChancePct") else null,
-                    fetchedAtMs = json.getLong("fetchedAtMs")
-                )
+                val tempC = json.getDouble("tempC")
+                val feels = json.optDouble("feelsLikeC", tempC)
+                val fetchedAt = json.getLong("fetchedAtMs")
+                if (!tempC.isFinite() || tempC !in -90.0..60.0 ||
+                    !feels.isFinite() || feels !in -90.0..60.0 ||
+                    fetchedAt <= 0L
+                ) {
+                    null
+                } else {
+                    WeatherData(
+                        tempC = tempC,
+                        feelsLikeC = feels,
+                        humidityPct = if (json.has("humidityPct"))
+                            json.optInt("humidityPct").takeIf { it in 0..100 }
+                        else null,
+                        windKmh = if (json.has("windKmh"))
+                            json.optDouble("windKmh")
+                                .takeIf { it.isFinite() && it in 0.0..500.0 }
+                        else null,
+                        weatherCode = json.optInt("weatherCode", -1),
+                        highC = if (json.has("highC"))
+                            json.optDouble("highC")
+                                .takeIf { it.isFinite() && it in -90.0..60.0 }
+                        else null,
+                        lowC = if (json.has("lowC"))
+                            json.optDouble("lowC")
+                                .takeIf { it.isFinite() && it in -90.0..60.0 }
+                        else null,
+                        rainChancePct = if (json.has("rainChancePct"))
+                            json.optInt("rainChancePct").takeIf { it in 0..100 }
+                        else null,
+                        fetchedAtMs = fetchedAt
+                    )
+                }
             } catch (e: Exception) {
                 null
             }
@@ -486,17 +585,32 @@ object WeatherPrayer {
         val json = JSONObject(raw)
         val timings = json.getJSONObject("minutes")
         val minutes = mutableMapOf<String, Int>()
+        val knownKeys = PRAYERS.map { it.key }.toSet()
         val keys = timings.keys()
         while (keys.hasNext()) {
             val key = keys.next()
-            minutes[key] = timings.getInt(key)
+            if (key !in knownKeys) continue
+            val value = timings.getInt(key)
+            if (value !in 0..1439) return null
+            minutes[key] = value
         }
-        if (minutes.isEmpty()) null
-        else PrayerDay(
-            dateKey = json.getString("dateKey"),
-            minutes = minutes,
-            fetchedAtMs = json.getLong("fetchedAtMs")
-        )
+        // Same bar as the network fetch: Fajr and Isha are the
+        // anchors; a cache without them is not a usable schedule
+        // (it previously made "next prayer" claim Isha is now).
+        if (!minutes.containsKey("Fajr") || !minutes.containsKey("Isha")) {
+            null
+        } else {
+            val fetchedAt = json.getLong("fetchedAtMs")
+            if (fetchedAt <= 0L) {
+                null
+            } else {
+                PrayerDay(
+                    dateKey = json.getString("dateKey"),
+                    minutes = minutes,
+                    fetchedAtMs = fetchedAt
+                )
+            }
+        }
     } catch (e: Exception) {
         null
     }
@@ -510,11 +624,15 @@ object WeatherPrayer {
             if (value !is String) continue
             if (!key.startsWith("weather|") && !key.startsWith("prayer|")) continue
             val fetchedAt = try {
-                JSONObject(value).optLong("fetchedAtMs", Long.MAX_VALUE)
+                JSONObject(value).optLong("fetchedAtMs", 0L)
             } catch (e: Exception) {
                 0L
             }
-            if (fetchedAt < cutoff) {
+            // Missing/invalid stamps and far-future stamps are not
+            // trustworthy cache; drop them with the expired ones.
+            if (fetchedAt < cutoff ||
+                fetchedAt > System.currentTimeMillis() + CACHE_MAX_AGE_MS
+            ) {
                 editor.remove(key)
                 changed = true
             }
@@ -541,7 +659,20 @@ object WeatherPrayer {
                 if (connection.responseCode != HttpURLConnection.HTTP_OK) {
                     return@withContext null
                 }
-                val body = connection.inputStream.bufferedReader().use { it.readText() }
+                // Bounded read: a malformed/huge body must not
+                // exhaust memory. Weather/prayer JSON is kilobytes.
+                val body = connection.inputStream.bufferedReader().use { reader ->
+                    val sb = StringBuilder()
+                    val buffer = CharArray(8192)
+                    var tooBig = false
+                    while (!tooBig) {
+                        val read = reader.read(buffer)
+                        if (read < 0) break
+                        sb.append(buffer, 0, read)
+                        if (sb.length > MAX_HTTP_BODY_CHARS) tooBig = true
+                    }
+                    if (tooBig) null else sb.toString()
+                } ?: return@withContext null
                 JSONObject(body)
             } catch (e: CancellationException) {
                 throw e
@@ -563,10 +694,17 @@ object WeatherPrayer {
     private fun dateKey(timeMs: Long): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(timeMs))
 
-    private fun startOfTodayMs(): Long =
+    /**
+     * Epoch ms for a local wall-clock [minutesOfDay] on the date of
+     * [baseMs] plus [addDays] calendar days. Calendar arithmetic
+     * keeps the local time correct across DST transitions.
+     */
+    private fun wallClockMs(baseMs: Long, minutesOfDay: Int, addDays: Int): Long =
         Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
+            timeInMillis = baseMs
+            add(Calendar.DAY_OF_YEAR, addDays)
+            set(Calendar.HOUR_OF_DAY, minutesOfDay / 60)
+            set(Calendar.MINUTE, minutesOfDay % 60)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis

@@ -2,6 +2,7 @@ package com.kaeni.assistant
 
 import android.Manifest
 import android.app.KeyguardManager
+import android.content.Context
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -21,7 +22,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -44,10 +44,19 @@ class MainActivity : ComponentActivity() {
     private var batteryExemptState = mutableStateOf(false)
     private var overlayAllowedState = mutableStateOf(false)
     private var fullScreenIntentAllowedState = mutableStateOf(false)
+    // Hoisted out of composition so onResume can refresh them: the
+    // mic permission and the settings screen must never go stale
+    // (revoked permission shown as granted, Settings left open over
+    // a secure lock after Power was pressed).
+    private var micPermissionState = mutableStateOf(false)
+    private var showSettingsState = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsRepo = SettingsRepository.getInstance(this)
+        val isRecreation = savedInstanceState != null
+        micPermissionState.value = checkMicPermission()
+        if (isSecureKeyguardLocked()) showSettingsState.value = false
         batteryExemptState.value = isIgnoringBatteryOptimizations()
         overlayAllowedState.value = Settings.canDrawOverlays(this)
         fullScreenIntentAllowedState.value = canUseFullScreenIntent()
@@ -62,8 +71,14 @@ class MainActivity : ComponentActivity() {
             val canDrawOverlays by overlayAllowedState
             val canUseFullScreenIntent by fullScreenIntentAllowedState
 
-            var showSettings by rememberSaveable { mutableStateOf(false) }
-            var hasMicPermission by remember { mutableStateOf(checkMicPermission()) }
+            var showSettings by showSettingsState
+            var hasMicPermission by micPermissionState
+            // What to do once the mic permission answer arrives, for
+            // the explicit tap that asked for it (enroll / wake /
+            // start). A bare grant must not start the service when
+            // the user had deliberately stopped it.
+            var pendingAfterMic by remember { mutableStateOf<(() -> Unit)?>(null) }
+            var revertEnabledOnMicDenial by remember { mutableStateOf(false) }
 
             val permissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -71,13 +86,36 @@ class MainActivity : ComponentActivity() {
                 val micGranted = result[Manifest.permission.RECORD_AUDIO] ?: checkMicPermission()
                 hasMicPermission = micGranted
                 KaeniStateHolder.update { it.copy(hasMicPermission = micGranted) }
+                val pending = pendingAfterMic
+                pendingAfterMic = null
                 if (micGranted) {
-                    KaeniService.sendAction(this@MainActivity, KaeniService.ACTION_START)
+                    when {
+                        pending != null -> pending()
+                        // Only an already-enabled service is revived
+                        // by a grant; opening the app or rotating it
+                        // must never undo a deliberate stop.
+                        settingsRepo.settings.value.serviceEnabledByUser ->
+                            KaeniService.sendAction(
+                                this@MainActivity,
+                                KaeniService.ACTION_START
+                            )
+                    }
+                } else if (revertEnabledOnMicDenial) {
+                    settingsRepo.update { it.copy(serviceEnabledByUser = false) }
                 }
+                revertEnabledOnMicDenial = false
             }
 
-            // Ask for permissions & start the foreground service on first launch
+            // Ask for permissions & start the foreground service on
+            // first launch only, and only when the user has not
+            // deliberately stopped Kaeni. Rotation/recreation and
+            // reopening after a stop must not restart it (onResume
+            // already revives an enabled service killed by MIUI).
             LaunchedEffect(Unit) {
+                if (isRecreation) return@LaunchedEffect
+                if (!settingsRepo.settings.value.serviceEnabledByUser) {
+                    return@LaunchedEffect
+                }
                 val needed = mutableListOf<String>()
                 if (!checkMicPermission()) {
                     needed += Manifest.permission.RECORD_AUDIO
@@ -122,6 +160,14 @@ class MainActivity : ComponentActivity() {
                 setImmersiveMode(!showSettings)
             }
 
+            // Keep-screen-on is desk mode's job only; holding it
+            // permanently drained battery whenever the face was open.
+            LaunchedEffect(settings.deskModeEnabled, settings.serviceEnabledByUser) {
+                applyKeepScreenOn(
+                    settings.deskModeEnabled && settings.serviceEnabledByUser
+                )
+            }
+
             KaeniTheme(accentColor = accentColor) {
                 Crossfade(
                     targetState = showSettings,
@@ -147,15 +193,15 @@ class MainActivity : ComponentActivity() {
                             },
                             onBack = { showSettings = false },
                             onTestVoice = { engine: VoiceEngine ->
-                                if (hasMicPermission) {
-                                    KaeniService.sendAction(
-                                        this@MainActivity,
-                                        KaeniService.ACTION_TEST_TTS,
-                                        voiceEngine = engine
-                                    )
-                                } else {
-                                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                                }
+                                // A voice test speaks; it does not
+                                // need the mic, so it must not trigger
+                                // a mic-permission request (whose grant
+                                // then started the whole service).
+                                KaeniService.sendAction(
+                                    this@MainActivity,
+                                    KaeniService.ACTION_TEST_TTS,
+                                    voiceEngine = engine
+                                )
                             },
                             onDownloadOfflineVoice = {
                                 KaeniService.sendAction(
@@ -189,6 +235,13 @@ class MainActivity : ComponentActivity() {
                                             KaeniService.ACTION_START
                                         )
                                     } else {
+                                        revertEnabledOnMicDenial = true
+                                        pendingAfterMic = {
+                                            KaeniService.sendAction(
+                                                this@MainActivity,
+                                                KaeniService.ACTION_START
+                                            )
+                                        }
                                         permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                                     }
                                 } else {
@@ -208,7 +261,7 @@ class MainActivity : ComponentActivity() {
                                 requestFullScreenIntentPermission()
                             },
                             onEnrollWakeWord = { phrase ->
-                                if (hasMicPermission) {
+                                val enroll = {
                                     settingsRepo.update {
                                         it.copy(
                                             wakeWordEnabled = true,
@@ -220,7 +273,11 @@ class MainActivity : ComponentActivity() {
                                         KaeniService.ACTION_ENROLL_WAKE_WORD,
                                         phrase
                                     )
+                                }
+                                if (hasMicPermission) {
+                                    enroll()
                                 } else {
+                                    pendingAfterMic = enroll
                                     permissionLauncher.launch(
                                         arrayOf(Manifest.permission.RECORD_AUDIO)
                                     )
@@ -241,16 +298,61 @@ class MainActivity : ComponentActivity() {
                             accentColor = accentColor,
                             hasMicPermission = hasMicPermission,
                             onFaceTap = {
-                                if (!uiState.isServiceRunning) {
-                                    settingsRepo.update { it.copy(serviceEnabledByUser = true) }
-                                    KaeniService.sendAction(this@MainActivity, KaeniService.ACTION_WAKE)
-                                } else if (uiState.robotState == RobotState.SLEEPING || uiState.robotState == RobotState.ERROR) {
-                                    KaeniService.sendAction(this@MainActivity, KaeniService.ACTION_WAKE)
-                                } else {
-                                    KaeniService.sendAction(this@MainActivity, KaeniService.ACTION_SLEEP)
+                                when {
+                                    !hasMicPermission -> {
+                                        // Explicit tap = explicit enable,
+                                        // but wake listening needs the
+                                        // mic: ask first, wake on grant,
+                                        // stay stopped on denial.
+                                        val wasEnabled =
+                                            settingsRepo.settings.value.serviceEnabledByUser
+                                        settingsRepo.update {
+                                            it.copy(serviceEnabledByUser = true)
+                                        }
+                                        revertEnabledOnMicDenial = !wasEnabled
+                                        pendingAfterMic = {
+                                            KaeniService.sendAction(
+                                                this@MainActivity,
+                                                KaeniService.ACTION_WAKE
+                                            )
+                                        }
+                                        permissionLauncher.launch(
+                                            arrayOf(Manifest.permission.RECORD_AUDIO)
+                                        )
+                                    }
+                                    !uiState.isServiceRunning -> {
+                                        settingsRepo.update {
+                                            it.copy(serviceEnabledByUser = true)
+                                        }
+                                        KaeniService.sendAction(
+                                            this@MainActivity,
+                                            KaeniService.ACTION_WAKE
+                                        )
+                                    }
+                                    uiState.robotState == RobotState.SLEEPING ||
+                                        uiState.robotState == RobotState.ERROR ->
+                                        KaeniService.sendAction(
+                                            this@MainActivity,
+                                            KaeniService.ACTION_WAKE
+                                        )
+                                    else ->
+                                        KaeniService.sendAction(
+                                            this@MainActivity,
+                                            KaeniService.ACTION_SLEEP
+                                        )
                                 }
                             },
-                            onOpenSettings = { showSettings = true },
+                            onOpenSettings = {
+                                // Settings hold API keys: never show
+                                // them over a secure lock. Ask Android
+                                // to dismiss the keyguard (PIN prompt)
+                                // and open Settings only on success.
+                                if (isSecureKeyguardLocked()) {
+                                    requestKeyguardDismiss { showSettings = true }
+                                } else {
+                                    showSettings = true
+                                }
+                            },
                             onRequestMicPermission = {
                                 permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                             }
@@ -265,6 +367,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         // Relaunched over the lock by desk mode / full-screen intent.
+        if (isSecureKeyguardLocked()) showSettingsState.value = false
         configureAodWindow()
         dismissKeyguardIfNotSecure()
     }
@@ -272,6 +375,10 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         val micGranted = checkMicPermission()
+        val micPermissionChanged =
+            KaeniStateHolder.uiState.value.hasMicPermission != micGranted
+        micPermissionState.value = micGranted
+        if (isSecureKeyguardLocked()) showSettingsState.value = false
         batteryExemptState.value = isIgnoringBatteryOptimizations()
         overlayAllowedState.value = Settings.canDrawOverlays(this)
         fullScreenIntentAllowedState.value = canUseFullScreenIntent()
@@ -285,6 +392,36 @@ class MainActivity : ComponentActivity() {
             !KaeniStateHolder.uiState.value.isServiceRunning
         ) {
             KaeniService.sendAction(this, KaeniService.ACTION_START)
+        } else if (micPermissionChanged &&
+            KaeniStateHolder.uiState.value.isServiceRunning
+        ) {
+            // Permission may have been revoked/granted in system
+            // Settings while we were away: let the service re-sync
+            // (it stops mic listening itself when revoked). Only
+            // when already running, so this never creates it.
+            KaeniService.sendAction(this, KaeniService.ACTION_SYNC_SETTINGS)
+        }
+    }
+
+    private fun isSecureKeyguardLocked(): Boolean = try {
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        keyguard.isKeyguardLocked && keyguard.isKeyguardSecure
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun requestKeyguardDismiss(onDismissed: () -> Unit) {
+        try {
+            val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            keyguard.requestDismissKeyguard(
+                this,
+                object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        onDismissed()
+                    }
+                }
+            )
+        } catch (_: Exception) {
         }
     }
 
@@ -379,8 +516,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyKeepScreenOn(keep: Boolean) {
+        if (keep) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     private fun configureAodWindow() {
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val s = settingsRepo.settings.value
+        applyKeepScreenOn(s.deskModeEnabled && s.serviceEnabledByUser)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)

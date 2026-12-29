@@ -18,18 +18,22 @@ class KaeniApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        UsageCounter.init(this)
-        MemoryStore.init(this)
-        AssistantPrefs.init(this)
-        NotificationInbox.init(this)
-        HabitStore.init(this)
-        ReminderStore.init(this)
-        QuickNotesStore.init(this)
-        FocusManager.init(this)
-        WeatherPrayer.init(this)
+        // Channels first, and every init isolated: one store failing
+        // must not crash the process or block the others. All store
+        // init()s are idempotent (first call wins), so the defensive
+        // re-init in receivers/services is harmless.
+        runCatching { createNotificationChannel() }
+        runCatching { UsageCounter.init(this) }
+        runCatching { MemoryStore.init(this) }
+        runCatching { AssistantPrefs.init(this) }
+        runCatching { NotificationInbox.init(this) }
+        runCatching { HabitStore.init(this) }
+        runCatching { ReminderStore.init(this) }
+        runCatching { QuickNotesStore.init(this) }
+        runCatching { FocusManager.init(this) }
+        runCatching { WeatherPrayer.init(this) }
         // Internal reminders survive reboot/update: re-arm them.
-        ReminderStore.rescheduleAll()
-        createNotificationChannel()
+        runCatching { ReminderStore.rescheduleAll() }
     }
 
     private fun createNotificationChannel() {
@@ -60,15 +64,28 @@ class KaeniApp : Application() {
                 enableVibration(false)
                 setSound(null, null)
             }
+            // Reminder channel up front too, so a reminder that
+            // falls back to a notification never races channel
+            // creation in the receiver/service.
+            val reminderChannel = NotificationChannel(
+                REMINDER_CHANNEL_ID,
+                "تذكيرات كائني",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "تذكيرات كائني الداخلية بمواعيدها"
+            }
             val manager = getSystemService(NotificationManager::class.java)
+                ?: return
             manager.createNotificationChannel(channel)
             manager.createNotificationChannel(wakeChannel)
+            manager.createNotificationChannel(reminderChannel)
         }
     }
 
     companion object {
         const val CHANNEL_ID = "kaeni_assistant_channel"
         const val WAKE_CHANNEL_ID = "kaeni_wake_channel"
+        const val REMINDER_CHANNEL_ID = "kaeni_reminders_channel"
     }
 }
 

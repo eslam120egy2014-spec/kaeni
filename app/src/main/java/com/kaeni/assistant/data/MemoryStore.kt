@@ -32,13 +32,18 @@ object MemoryStore {
 
     fun init(context: Context) {
         if (prefs == null) {
-            prefs = context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            synchronized(this) {
+                if (prefs == null) {
+                    prefs = context.applicationContext
+                        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                }
+            }
         }
     }
 
     @Synchronized
-    fun userName(): String = prefs?.getString(KEY_USER_NAME, "").orEmpty().trim()
+    fun userName(): String =
+        (prefs?.all?.get(KEY_USER_NAME) as? String).orEmpty().trim()
 
     @Synchronized
     fun setUserName(name: String) {
@@ -47,27 +52,39 @@ object MemoryStore {
 
     @Synchronized
     fun facts(): List<Memory> {
-        val raw = prefs?.getString(KEY_FACTS, "").orEmpty()
+        val store = prefs ?: return emptyList()
+        val raw = RawPrefsBackup.rawString(store, KEY_FACTS) ?: return emptyList()
         if (raw.isBlank()) return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val text = obj.optString("t").trim()
-                    if (text.isNotBlank()) {
-                        add(Memory(text, obj.optLong("at", 0L)))
-                    }
-                }
-            }
+        val arr = try {
+            JSONArray(raw)
         } catch (_: Exception) {
-            emptyList()
+            // Corrupt JSON must not be silently replaced by the next
+            // save: preserve the raw bytes first.
+            RawPrefsBackup.backupRaw(store, KEY_FACTS, raw)
+            return emptyList()
         }
+        var dropped = false
+        val parsed = buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i)
+                val text = obj?.optString("t")?.trim().orEmpty()
+                if (obj == null || text.isBlank()) {
+                    dropped = true
+                    continue
+                }
+                add(Memory(text, obj.optLong("at", 0L)))
+            }
+        }
+        if (dropped || parsed.size > MAX_FACTS) {
+            RawPrefsBackup.backupRaw(store, KEY_FACTS, raw)
+        }
+        return parsed.takeLast(MAX_FACTS)
     }
 
     /** Returns true if stored, false if it was blank or an exact duplicate. */
     @Synchronized
     fun remember(rawText: String): Boolean {
+        if (prefs == null) return false
         val text = rawText.trim().replace(Regex("\\s+"), " ").take(MAX_FACT_CHARS)
         if (text.isBlank()) return false
         val current = facts().toMutableList()
@@ -87,9 +104,13 @@ object MemoryStore {
         return removed
     }
 
+    /** Explicit erase (incl. corrupt backups), confirmed on disk. */
     @Synchronized
     fun clearAll() {
-        prefs?.edit()?.remove(KEY_FACTS)?.remove(KEY_USER_NAME)?.apply()
+        val store = prefs ?: return
+        val editor = store.edit().remove(KEY_FACTS).remove(KEY_USER_NAME)
+        RawPrefsBackup.removeBackups(editor, store, KEY_FACTS)
+        editor.commit()
     }
 
     /**

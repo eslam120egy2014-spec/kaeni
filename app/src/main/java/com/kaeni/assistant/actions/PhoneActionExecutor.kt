@@ -15,6 +15,7 @@ import com.kaeni.assistant.ai.FocusManager
 import com.kaeni.assistant.data.AssistantPrefs
 import com.kaeni.assistant.data.KaeniStateHolder
 import com.kaeni.assistant.data.MemoryStore
+import com.kaeni.assistant.data.NotificationInbox
 import com.kaeni.assistant.data.QuickNotesStore
 import com.kaeni.assistant.data.ReminderStore
 import com.kaeni.assistant.home.HomeAssistantClient
@@ -63,34 +64,48 @@ object PhoneActionExecutor {
     fun parseTags(rawReply: String): ParsedAiTags {
         var text = rawReply
         var mood: RobotMood? = null
+        var action: PhoneAction? = null
 
-        // Extract [[MOOD:...]]
-        val moodStart = "[[MOOD:"
-        val mIdx = text.indexOf(moodStart, ignoreCase = true)
-        if (mIdx >= 0) {
-            val endIdx = text.indexOf("]]", startIndex = mIdx + moodStart.length)
-            if (endIdx >= 0) {
-                val rawMood = text.substring(mIdx + moodStart.length, endIdx)
-                mood = RobotMood.fromTag(rawMood)
-                text = text.substring(0, mIdx) + " " + text.substring(endIdx + 2)
-            } else {
+        // Extract EVERY [[MOOD:...]] tag (any case): a second tag
+        // must never be spoken aloud. First mood wins.
+        while (true) {
+            val mIdx = text.indexOf("[[MOOD:", ignoreCase = true)
+            if (mIdx < 0) break
+            val endIdx = text.indexOf("]]", startIndex = mIdx + 7)
+            if (endIdx < 0) {
                 text = text.substring(0, mIdx)
+                break
             }
+            if (mood == null) {
+                mood = RobotMood.fromTag(text.substring(mIdx + 7, endIdx))
+            }
+            text = text.substring(0, mIdx) + " " + text.substring(endIdx + 2)
         }
 
-        // Extract [[ACTION:{...}]]
-        val startMarker = "[[ACTION:"
-        val endMarker = "]]"
-        val startIdx = text.indexOf(startMarker)
-        var action: PhoneAction? = null
-        if (startIdx >= 0) {
-            val jsonStart = startIdx + startMarker.length
-            val endIdx = text.indexOf(endMarker, startIndex = jsonStart)
-            if (endIdx < 0) {
-                text = text.substring(0, startIdx)
-            } else {
-                val jsonStr = text.substring(jsonStart, endIdx).trim()
-                text = text.substring(0, startIdx) + " " + text.substring(endIdx + endMarker.length)
+        // Extract EVERY [[ACTION:{...}]] tag (any case). The JSON is
+        // scanned with brace/string awareness, so a "]]" inside a
+        // JSON string value (e.g. message text) does not truncate
+        // it. First valid action wins; malformed tags are stripped,
+        // never spoken.
+        while (true) {
+            val startIdx = text.indexOf("[[ACTION:", ignoreCase = true)
+            if (startIdx < 0) break
+            val jsonStart = startIdx + "[[ACTION:".length
+            val jsonEnd = scanJsonObjectEnd(text, jsonStart)
+            if (jsonEnd < 0) {
+                val tagEnd = text.indexOf("]]", startIndex = jsonStart)
+                text = if (tagEnd < 0) {
+                    text.substring(0, startIdx)
+                } else {
+                    text.substring(0, startIdx) + " " + text.substring(tagEnd + 2)
+                }
+                continue
+            }
+            val jsonStr = text.substring(jsonStart, jsonEnd).trim()
+            var after = jsonEnd
+            if (text.startsWith("]]", after)) after += 2
+            text = text.substring(0, startIdx) + " " + text.substring(after)
+            if (action == null) {
                 action = try {
                     val obj = JSONObject(jsonStr)
                     val type = obj.optString("type").trim().uppercase(Locale.US)
@@ -106,6 +121,49 @@ object PhoneActionExecutor {
             action = action,
             mood = mood
         )
+    }
+
+    /** Index just past the closing brace of the JSON object starting
+     *  at/after [from], honouring strings and escapes; -1 if none. */
+    private fun scanJsonObjectEnd(text: String, from: Int): Int {
+        var i = from
+        while (i < text.length && text[i].isWhitespace()) i++
+        if (i >= text.length || text[i] != '{') return -1
+        var depth = 0
+        var inString = false
+        var escaped = false
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                escaped -> escaped = false
+                inString && c == '\\' -> escaped = true
+                c == '"' -> inString = !inString
+                !inString && c == '{' -> depth++
+                !inString && c == '}' -> {
+                    depth--
+                    if (depth == 0) return i + 1
+                }
+            }
+            i++
+        }
+        return -1
+    }
+
+    /** Strict integer field: 5.5 or "5" is not silently truncated
+     *  to 5 the way JSONObject.optInt would. */
+    private fun optIntStrict(json: JSONObject, key: String): Int? {
+        if (!json.has(key) || json.isNull(key)) return null
+        val value = json.opt(key) as? Number ?: return null
+        val d = value.toDouble()
+        if (d % 1.0 != 0.0 || d < Int.MIN_VALUE || d > Int.MAX_VALUE) return null
+        return d.toInt()
+    }
+
+    /** Required boolean field; absent means "unclear", never a
+     *  guessed default like turn-on. */
+    private fun optBooleanStrict(json: JSONObject, key: String): Boolean? {
+        if (!json.has(key) || json.isNull(key)) return null
+        return json.opt(key) as? Boolean
     }
 
     /**
@@ -128,13 +186,17 @@ object PhoneActionExecutor {
                 "OPEN_UBER" -> openUber(context, action.json.optString("destination"))
                 "SET_ALARM" -> setAlarm(
                     context,
-                    hour = action.json.optInt("hour", -1),
-                    minute = action.json.optInt("minute", 0),
+                    hour = optIntStrict(action.json, "hour") ?: -1,
+                    minute = if (action.json.has("minute")) {
+                        optIntStrict(action.json, "minute") ?: -1
+                    } else {
+                        0
+                    },
                     label = action.json.optString("label")
                 )
                 "SET_TIMER" -> setTimer(
                     context,
-                    seconds = action.json.optInt("seconds", -1),
+                    seconds = optIntStrict(action.json, "seconds") ?: -1,
                     label = action.json.optString("label")
                 )
                 "YOUTUBE_SEARCH" -> youtubeSearch(context, action.json.optString("query"))
@@ -151,33 +213,90 @@ object PhoneActionExecutor {
                     text = action.json.optString("text")
                 )
                 "VACUUM" -> vacuum(context, action.json.optString("command"))
-                "HOME_ASSISTANT" -> homeAssistantDevice(
-                    target = action.json.optString("target"),
-                    turnOn = action.json.optBoolean("on", true)
-                )
-                "FLASHLIGHT" -> toggleFlashlight(context, action.json.optBoolean("on", true))
+                "HOME_ASSISTANT" -> {
+                    val on = optBooleanStrict(action.json, "on")
+                        ?: return ActionResult.Failed("مش واضح أشغل ولا أطفي الجهاز.")
+                    homeAssistantDevice(
+                        target = action.json.optString("target"),
+                        turnOn = on
+                    )
+                }
+                "FLASHLIGHT" -> {
+                    val on = optBooleanStrict(action.json, "on")
+                        ?: return ActionResult.Failed("مش واضح أشغل الكشاف ولا أطفيه.")
+                    toggleFlashlight(context, on)
+                }
                 "VOLUME" -> adjustVolume(context, action.json.optString("action"))
                 "REMEMBER" -> {
                     val fact = action.json.optString("text").trim()
-                    if (fact.isNotBlank() && MemoryStore.remember(fact)) {
-                        ActionResult.Executed("اتحفظت في الذاكرة")
-                    } else {
-                        ActionResult.Executed("موجودة في الذاكرة أصلاً")
+                    when {
+                        fact.isBlank() -> ActionResult.Failed("مفيش حاجة أحفظها.")
+                        MemoryStore.remember(fact) ->
+                            ActionResult.Executed("اتحفظت في الذاكرة")
+                        else -> ActionResult.Executed("موجودة في الذاكرة أصلاً")
                     }
+                }
+                "SET_USER_NAME" -> {
+                    val name = action.json.optString("name").trim()
+                    if (name.isBlank()) {
+                        ActionResult.Failed("الاسم فاضي.")
+                    } else {
+                        MemoryStore.setUserName(name)
+                        ActionResult.Executed("اتحفظ الاسم: $name")
+                    }
+                }
+                "CLEAR_MEMORY" -> {
+                    MemoryStore.clearAll()
+                    ActionResult.Executed("اتمسحت الذاكرة")
+                }
+                "CLEAR_NOTES" -> {
+                    QuickNotesStore.clearAll()
+                    ActionResult.Executed("اتمسحت قائمة الطلبات")
+                }
+                "REMOVE_NOTE" -> {
+                    val target = action.json.optString("text").trim()
+                    val removed = if (target.isBlank()) {
+                        null
+                    } else {
+                        QuickNotesStore.removeByText(target)
+                    }
+                    if (removed != null) {
+                        ActionResult.Executed("اتشالت من القائمة: $removed")
+                    } else {
+                        ActionResult.Failed("ملقتش «$target» في القائمة.")
+                    }
+                }
+                "CLEAR_REMINDERS" -> {
+                    ReminderStore.clearAll()
+                    ActionResult.Executed("اتمسحت التذكيرات")
+                }
+                "CLEAR_NOTIFICATIONS" -> {
+                    NotificationInbox.clear()
+                    ActionResult.Executed("اتمسحت الإشعارات المحفوظة")
                 }
                 "ADD_NOTE" -> {
                     val raw = action.json.optString("text").ifBlank { action.json.optString("items") }
                     val items = QuickNotesStore.splitSpokenList(raw)
-                    val added = QuickNotesStore.addItems(items)
-                    if (added.isNotEmpty()) {
-                        ActionResult.Executed("اتضافت للقائمة: ${added.joinToString("، ")}")
+                    if (items.isEmpty()) {
+                        ActionResult.Failed("مفيش حاجة أضيفها للقائمة.")
                     } else {
-                        ActionResult.Executed("موجودة في القائمة أصلاً")
+                        val added = QuickNotesStore.addItems(items)
+                        if (added.isNotEmpty()) {
+                            ActionResult.Executed("اتضافت للقائمة: ${added.joinToString("، ")}")
+                        } else {
+                            ActionResult.Executed("موجودة في القائمة أصلاً")
+                        }
                     }
                 }
                 "ADD_REMINDER" -> addAiReminder(action.json)
                 "START_FOCUS" -> {
-                    val mins = action.json.optInt("minutes", 25).coerceIn(1, 180)
+                    val mins = if (action.json.has("minutes")) {
+                        optIntStrict(action.json, "minutes")
+                            ?.takeIf { it in 1..180 }
+                            ?: return ActionResult.Failed("مدة التركيز مش واضحة.")
+                    } else {
+                        25
+                    }
                     val isBreak = action.json.optBoolean("isBreak", false)
                     FocusManager.start(minutes = mins, isBreak = isBreak)
                     ActionResult.Executed(if (isBreak) "بدأت راحة $mins دقيقة" else "بدأت جلسة تركيز $mins دقيقة")
@@ -196,10 +315,20 @@ object PhoneActionExecutor {
     private fun toggleFlashlight(context: Context, on: Boolean): ActionResult {
         return try {
             val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val cameraId = cm.cameraIdList.firstOrNull { id ->
-                cm.getCameraCharacteristics(id)
-                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            } ?: return ActionResult.Failed("الموبايل ده مفيهوش فلاش.")
+            val withFlash = cm.cameraIdList.filter { id ->
+                runCatching {
+                    cm.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                }.getOrDefault(false)
+            }
+            val cameraId = withFlash.firstOrNull { id ->
+                runCatching {
+                    cm.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.LENS_FACING) ==
+                        CameraCharacteristics.LENS_FACING_BACK
+                }.getOrDefault(false)
+            } ?: withFlash.firstOrNull()
+                ?: return ActionResult.Failed("الموبايل ده مفيهوش فلاش.")
             cm.setTorchMode(cameraId, on)
             ActionResult.Executed(if (on) "الكشاف اشتغل" else "الكشاف اتطفى")
         } catch (_: Exception) {
@@ -209,26 +338,50 @@ object PhoneActionExecutor {
 
     private fun adjustVolume(context: Context, mode: String): ActionResult {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val stream = AudioManager.STREAM_MUSIC
+        val current = am.getStreamVolume(stream)
+        val max = am.getStreamMaxVolume(stream)
+        val min = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            am.getStreamMinVolume(stream)
+        } else {
+            0
+        }
         return when (mode.lowercase(Locale.US)) {
             "up", "higher", "louder" -> {
-                repeat(2) {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                if (current >= max) {
+                    ActionResult.Failed("الصوت على آخره أصلاً يا صاحبي.")
+                } else {
+                    repeat(2) {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    }
+                    ActionResult.Executed("عليت الصوت")
                 }
-                ActionResult.Executed("عليت الصوت")
             }
             "down", "lower", "quieter" -> {
-                repeat(2) {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                if (current <= min) {
+                    ActionResult.Failed("الصوت على أوطى حاجة أصلاً يا صاحبي.")
+                } else {
+                    repeat(2) {
+                        am.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    }
+                    ActionResult.Executed("وطيت الصوت")
                 }
-                ActionResult.Executed("وطيت الصوت")
             }
             "mute", "silent" -> {
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
-                ActionResult.Executed("كتمت الصوت")
+                if (am.isStreamMute(stream)) {
+                    ActionResult.Failed("الصوت مكتوم أصلاً يا صاحبي.")
+                } else {
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                    ActionResult.Executed("كتمت الصوت")
+                }
             }
             "unmute" -> {
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
-                ActionResult.Executed("رجعت الصوت")
+                if (!am.isStreamMute(stream)) {
+                    ActionResult.Failed("الصوت مش مكتوم أصلاً يا صاحبي.")
+                } else {
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
+                    ActionResult.Executed("رجعت الصوت")
+                }
             }
             else -> ActionResult.Failed("أمر صوت مش مفهوم.")
         }
@@ -237,28 +390,66 @@ object PhoneActionExecutor {
     private fun addAiReminder(json: JSONObject): ActionResult {
         val text = json.optString("text").trim()
         if (text.isBlank()) return ActionResult.Failed("نص التذكير فاضي.")
-        val triggerAt = when {
-            json.has("delayMinutes") && json.optInt("delayMinutes", 0) > 0 ->
-                System.currentTimeMillis() + json.optInt("delayMinutes") * 60_000L
+        val now = System.currentTimeMillis()
+        val triggerAt: Long = when {
+            json.has("triggerAtMs") -> {
+                val at = (json.opt("triggerAtMs") as? Number)?.toLong()
+                    ?: return ActionResult.Failed("وقت التذكير مش واضح.")
+                if (at <= now || at > now + 366L * 86_400_000L) {
+                    return ActionResult.Failed("وقت التذكير مش في المستقبل.")
+                }
+                at
+            }
+            json.has("delayMinutes") -> {
+                val delay = optIntStrict(json, "delayMinutes")
+                    ?: return ActionResult.Failed("وقت التذكير مش واضح.")
+                if (delay <= 0 || delay > 366 * 24 * 60) {
+                    return ActionResult.Failed("مدة التذكير مش واضحة.")
+                }
+                now + delay * 60_000L
+            }
             json.has("hour") -> {
+                val hour = optIntStrict(json, "hour")
+                    ?.takeIf { it in 0..23 }
+                    ?: return ActionResult.Failed("ساعة التذكير مش واضحة.")
+                val minute = if (json.has("minute")) {
+                    optIntStrict(json, "minute")?.takeIf { it in 0..59 }
+                        ?: return ActionResult.Failed("دقايق التذكير مش واضحة.")
+                } else {
+                    0
+                }
+                val dayOffset = if (json.has("dayOffset")) {
+                    optIntStrict(json, "dayOffset")?.takeIf { it in 0..365 }
+                        ?: return ActionResult.Failed("يوم التذكير مش واضح.")
+                } else {
+                    0
+                }
                 val cal = Calendar.getInstance().apply {
-                    add(Calendar.DAY_OF_YEAR, json.optInt("dayOffset", 0).coerceIn(0, 365))
-                    set(Calendar.HOUR_OF_DAY, json.optInt("hour").coerceIn(0, 23))
-                    set(Calendar.MINUTE, json.optInt("minute", 0).coerceIn(0, 59))
+                    add(Calendar.DAY_OF_YEAR, dayOffset)
+                    set(Calendar.HOUR_OF_DAY, hour)
+                    set(Calendar.MINUTE, minute)
                     set(Calendar.SECOND, 0)
                     set(Calendar.MILLISECOND, 0)
                 }
-                if (cal.timeInMillis <= System.currentTimeMillis()) cal.add(Calendar.DAY_OF_YEAR, 1)
+                if (cal.timeInMillis <= now) {
+                    // An explicitly named day is never silently
+                    // shifted; only a bare clock time rolls to tomorrow.
+                    if (json.has("dayOffset")) {
+                        return ActionResult.Failed("الوقت ده عدى خلاص يا صاحبي.")
+                    }
+                    cal.add(Calendar.DAY_OF_YEAR, 1)
+                }
                 cal.timeInMillis
             }
             else -> return ActionResult.Failed("وقت التذكير مش واضح.")
         }
         val saved = ReminderStore.add(text, triggerAt)
-        return if (saved != null) {
-            ActionResult.Executed("اتحفظ تذكير: $text")
-        } else {
-            ActionResult.Failed("معرفتش أحفظ التذكير.")
-        }
+            ?: return ActionResult.Failed("معرفتش أحفظ التذكير.")
+        // Optional paired memory fact (appointment commands), saved
+        // only after the reminder itself succeeded.
+        json.optString("rememberText").trim().takeIf { it.isNotBlank() }
+            ?.let { MemoryStore.remember(it) }
+        return ActionResult.Executed("اتحفظ تذكير: ${saved.text}")
     }
 
     private fun openMap(context: Context, query: String, navigate: Boolean): ActionResult {
@@ -334,14 +525,16 @@ object PhoneActionExecutor {
         }
         return if (intent.resolveActivity(context.packageManager) != null) {
             context.startActivity(intent)
-            ActionResult.Executed("ضبط المنبّه الساعة $hour:${minute.toString().padStart(2, '0')}")
+            // SKIP_UI is off: the clock app shows its confirmation
+            // screen, so claim only that it was opened.
+            ActionResult.Executed("فتحت شاشة ضبط المنبّه الساعة $hour:${minute.toString().padStart(2, '0')}، أكد من هناك")
         } else {
             ActionResult.Failed("مفيش تطبيق ساعة يدعم المنبّه.")
         }
     }
 
     private fun setTimer(context: Context, seconds: Int, label: String): ActionResult {
-        if (seconds <= 0) {
+        if (seconds <= 0 || seconds > 7 * 24 * 3600) {
             return ActionResult.Failed("مدة التايمر مش واضحة.")
         }
         val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
@@ -352,7 +545,7 @@ object PhoneActionExecutor {
         }
         return if (intent.resolveActivity(context.packageManager) != null) {
             context.startActivity(intent)
-            ActionResult.Executed("ضبط تايمر")
+            ActionResult.Executed("فتحت شاشة ضبط التايمر، أكد من هناك")
         } else {
             ActionResult.Failed("مفيش تطبيق ساعة يدعم التايمر.")
         }
@@ -398,8 +591,13 @@ object PhoneActionExecutor {
     }
 
     private fun dialNumber(context: Context, phone: String): ActionResult {
-        val digits = phone.replace(Regex("[^+0-9]"), "")
-        if (digits.isBlank()) return ActionResult.Failed("رقم التليفون مش واضح.")
+        val cleaned = ArabicText.toWesternDigits(phone).trim()
+        val digits = (if (cleaned.startsWith("+")) "+" else "") +
+            cleaned.replace(Regex("[^0-9]"), "")
+        val digitCount = digits.count { it.isDigit() }
+        if (digitCount !in 7..15) {
+            return ActionResult.Failed("رقم التليفون مش واضح.")
+        }
         val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$digits")).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -412,31 +610,51 @@ object PhoneActionExecutor {
     }
 
     private fun openWhatsApp(context: Context, phone: String, text: String): ActionResult {
-        val digits = phone.replace(Regex("[^0-9]"), "")
-        val normalizedPhone = when {
-            digits.startsWith("01") && digits.length == 11 -> "2$digits" // Egypt local mobile -> +20
-            else -> digits
+        val digits = ArabicText.toWesternDigits(phone).replace(Regex("[^0-9]"), "")
+        if (digits.isBlank()) {
+            // Opening WhatsApp itself is fine; silently dropping a
+            // prepared message because the number was missing is not.
+            return if (text.isBlank()) {
+                openApp(context, "whatsapp")
+            } else {
+                ActionResult.Failed("رقم واتساب مش واضح، فمبعتش حاجة.")
+            }
         }
-        if (normalizedPhone.isBlank()) return openApp(context, "whatsapp")
+        val normalizedPhone = when {
+            digits.startsWith("0020") && digits.length == 14 -> digits.drop(2)
+            digits.startsWith("20") && digits.length == 12 -> digits
+            digits.startsWith("01") && digits.length == 11 -> "2$digits" // Egypt local mobile -> +20
+            digits.startsWith("0") -> return ActionResult.Failed(
+                "الرقم ده شكله أرضي أو ناقص، واتساب محتاج رقم موبايل بكود الدولة."
+            )
+            digits.length in 10..15 -> digits
+            else -> return ActionResult.Failed("رقم واتساب مش واضح.")
+        }
         val url = buildString {
             append("https://wa.me/$normalizedPhone")
             if (text.isNotBlank()) append("?text=${Uri.encode(text.trim())}")
         }
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            setPackage("com.whatsapp")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
         val pm = context.packageManager
-        if (intent.resolveActivity(pm) != null) {
-            context.startActivity(intent)
-            return ActionResult.Executed("فتح محادثة واتساب")
+        // Regular WhatsApp first, then WhatsApp Business: a phone
+        // with only Business installed must still open the chat.
+        for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b")) {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                setPackage(pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (intent.resolveActivity(pm) != null) {
+                context.startActivity(intent)
+                return ActionResult.Executed("فتح محادثة واتساب، راجع ودوس إرسال بنفسك")
+            }
         }
+        // No package-pinned handler: let Android offer a handler,
+        // but say plainly that WhatsApp itself was not found.
         val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (fallback.resolveActivity(pm) != null) {
             context.startActivity(fallback)
-            return ActionResult.Executed("فتح واتساب")
+            return ActionResult.Executed("فتح رابط واتساب في المتصفح لأن التطبيق مش ظاهر")
         }
         return ActionResult.Failed("واتساب مش مثبّت.")
     }
@@ -444,24 +662,35 @@ object PhoneActionExecutor {
     /**
      * «ابعت واتساب لفلان وقوله كذا»: resolve the spoken name in the
      * phone contacts, then open that WhatsApp chat with the text
-     * ready. The user presses send himself — Android offers no
-     * silent-send path without an accessibility service.
+     * ready. Ambiguous names fail with the candidates named — the
+     * first contact in the list is never messaged on a tie.
      */
     private fun whatsAppToName(context: Context, name: String, text: String): ActionResult {
         val spokenName = name.trim()
         if (spokenName.isBlank()) return ActionResult.Failed("اسم مين يا صاحبي؟")
-        if (!ContactsHelper.hasPermission(context)) {
-            return ActionResult.Failed(
+        return when (val lookup = ContactsHelper.findByNameDetailed(context, spokenName)) {
+            is ContactsHelper.Lookup.Found -> {
+                val result = openWhatsApp(context, lookup.match.phone, text)
+                if (result is ActionResult.Executed) {
+                    ActionResult.Executed(
+                        "فتح واتساب على ${lookup.match.displayName}، راجع الاسم ودوس إرسال بنفسك"
+                    )
+                } else {
+                    result
+                }
+            }
+            is ContactsHelper.Lookup.Ambiguous -> ActionResult.Failed(
+                "في أكتر من «$spokenName» في جهات اتصالك: " +
+                    lookup.names.joinToString("، ") +
+                    ". قولي الاسم كامل عشان مبعتش لحد غلط."
+            )
+            ContactsHelper.Lookup.NotFound ->
+                ActionResult.Failed("ملقتش اسم «$spokenName» في جهات اتصالك يا صاحبي.")
+            ContactsHelper.Lookup.NoPermission -> ActionResult.Failed(
                 "محتاج إذن جهات الاتصال عشان أوصل لرقم $spokenName. فعّله من إعدادات كائني، قسم واتساب."
             )
-        }
-        val match = ContactsHelper.findByName(context, spokenName)
-            ?: return ActionResult.Failed("ملقتش اسم «$spokenName» في جهات اتصالك يا صاحبي.")
-        val result = openWhatsApp(context, match.phone, text)
-        return if (result is ActionResult.Executed) {
-            ActionResult.Executed("فتح واتساب على ${match.displayName}، دوس إرسال بنفسك")
-        } else {
-            result
+            ContactsHelper.Lookup.Error ->
+                ActionResult.Failed("معرفتش أقرا جهات الاتصال دلوقتي يا صاحبي.")
         }
     }
 
@@ -473,14 +702,21 @@ object PhoneActionExecutor {
      * one tap. No fake direct connection is claimed.
      */
     private fun vacuum(context: Context, command: String): ActionResult {
+        if (command !in setOf("start", "stop", "dock")) {
+            return ActionResult.Failed("أمر مكنسة مش معروف.")
+        }
         if (AssistantPrefs.homeAssistantConfigured) {
             Thread {
-                val message = when (val res = HomeAssistantClient.vacuum(command)) {
-                    is HomeAssistantClient.Result.Ok -> res.message
-                    is HomeAssistantClient.Result.Failed -> res.message
+                val (message, failed) = when (val res = HomeAssistantClient.vacuum(command)) {
+                    is HomeAssistantClient.Result.Ok -> res.message to false
+                    is HomeAssistantClient.Result.Failed -> res.message to true
                 }
                 KaeniStateHolder.update {
-                    it.copy(lastReplyText = message, statusLabel = message)
+                    it.copy(
+                        lastReplyText = message,
+                        statusLabel = message,
+                        errorMessage = if (failed) message else it.errorMessage
+                    )
                 }
             }.start()
             return ActionResult.Executed("بيكلم Home Assistant عشان المكنسة")
@@ -499,18 +735,23 @@ object PhoneActionExecutor {
 
     /** Lights/AC/etc. via Home Assistant; honest failure without it. */
     private fun homeAssistantDevice(target: String, turnOn: Boolean): ActionResult {
+        if (target.isBlank()) return ActionResult.Failed("جهاز إيه يا صاحبي؟")
         if (!AssistantPrefs.homeAssistantConfigured) {
             return ActionResult.Failed(
                 "Home Assistant مش متوصل، فمش هقدر أتحكم في $target بصوتي."
             )
         }
         Thread {
-            val message = when (val res = HomeAssistantClient.device(target, turnOn)) {
-                is HomeAssistantClient.Result.Ok -> res.message
-                is HomeAssistantClient.Result.Failed -> res.message
+            val (message, failed) = when (val res = HomeAssistantClient.device(target, turnOn)) {
+                is HomeAssistantClient.Result.Ok -> res.message to false
+                is HomeAssistantClient.Result.Failed -> res.message to true
             }
             KaeniStateHolder.update {
-                it.copy(lastReplyText = message, statusLabel = message)
+                it.copy(
+                    lastReplyText = message,
+                    statusLabel = message,
+                    errorMessage = if (failed) message else it.errorMessage
+                )
             }
         }.start()
         return ActionResult.Executed("بيكلم Home Assistant")
@@ -566,53 +807,80 @@ object PhoneActionExecutor {
             }
         }
 
-        // Known popular packages & Arabic aliases (Egypt-first)
-        val matchedPkg = APP_ALIASES.entries.firstOrNull { (alias, _) ->
+        // Known popular packages & Arabic aliases (Egypt-first).
+        // Longest whole-phrase alias wins, so «واتساب بيزنس» opens
+        // Business, not whichever of «واتساب»/«واتساب بيزنس» the map
+        // happens to iterate first; a tie between different packages
+        // is an explicit ambiguity, never a coin flip.
+        val aliasMatches = APP_ALIASES.entries.mapNotNull { (alias, pkg) ->
             val na = normalize(alias)
-            query == na || query.contains(na) || na.contains(query)
-        }?.value
-
-        if (matchedPkg != null) {
-            val launch = pm.getLaunchIntentForPackage(matchedPkg)
+            val score = when {
+                query == na -> 100 + na.length
+                ArabicText.hasPhrase(query, na) -> 80 + na.length
+                ArabicText.hasPhrase(na, query) -> 60 + query.length
+                else -> 0
+            }
+            if (score > 0) pkg to score else null
+        }
+        if (aliasMatches.isNotEmpty()) {
+            val bestScore = aliasMatches.maxOf { it.second }
+            val bestPkgs = aliasMatches.filter { it.second == bestScore }
+                .map { it.first }.distinct()
+            if (bestPkgs.size > 1) {
+                return ActionResult.Failed("في أكتر من تطبيق ينفع «$rawName»، قولي اسمه بالظبط.")
+            }
+            val launch = pm.getLaunchIntentForPackage(bestPkgs.first())
             if (launch != null) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(launch)
                 return ActionResult.Executed("فتح $rawName")
             }
+            if (bestScore >= 100) {
+                // The exact app asked for is not installed; opening a
+                // look-alike instead would be a silent substitution.
+                return ActionResult.Failed("تطبيق «$rawName» مش مثبّت على الموبايل.")
+            }
         }
 
-        // Fuzzy search across all installed launchable apps
+        // Fuzzy search across all installed launchable apps:
+        // whole-word / prefix evidence only, unique winner required.
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(mainIntent, PackageManager.MATCH_DEFAULT_ONLY)
-        var bestPkg: String? = null
-        var bestLabel: String? = null
-        var bestScore = 0
-
+        val scored = mutableListOf<Triple<String, String, Int>>()
         for (ri in apps) {
             val pkg = ri.activityInfo.packageName
             val label = ri.loadLabel(pm)?.toString().orEmpty()
             val normLabel = normalize(label)
-            val normPkg = pkg.lowercase(Locale.US)
+            val labelWords = normLabel.split(" ").filter { it.isNotBlank() }
+            val queryWords = query.split(" ").filter { it.isNotBlank() }
             val score = when {
                 normLabel == query -> 100
-                normLabel.startsWith(query) -> 80
-                normLabel.contains(query) -> 60
-                query.length >= 3 && normPkg.contains(query) -> 45
+                labelWords.size > queryWords.size &&
+                    labelWords.subList(0, queryWords.size) == queryWords -> 85
+                queryWords.isNotEmpty() && queryWords.all { it in labelWords } -> 70
+                query.length >= 4 && labelWords.any { it.startsWith(query) } -> 55
+                query.length >= 4 && query.all { it.code < 128 } &&
+                    pkg.lowercase(Locale.US).contains(query) -> 45
                 else -> 0
             }
-            if (score > bestScore) {
-                bestScore = score
-                bestPkg = pkg
-                bestLabel = label
-            }
+            if (score > 0) scored += Triple(pkg, label, score)
         }
-
-        if (bestPkg != null) {
-            val launch = pm.getLaunchIntentForPackage(bestPkg)
+        val bestScore = scored.maxOfOrNull { it.third } ?: 0
+        if (bestScore >= 55) {
+            val best = scored.filter { it.third == bestScore }
+                .distinctBy { it.first }
+            if (best.size > 1) {
+                return ActionResult.Failed(
+                    "في أكتر من تطبيق ينفع «$rawName»: " +
+                        best.take(3).joinToString("، ") { it.second } +
+                        ". قولي اسمه بالظبط."
+                )
+            }
+            val launch = pm.getLaunchIntentForPackage(best.first().first)
             if (launch != null) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(launch)
-                return ActionResult.Executed("فتح ${bestLabel ?: rawName}")
+                return ActionResult.Executed("فتح ${best.first().second}")
             }
         }
 
@@ -635,6 +903,8 @@ object PhoneActionExecutor {
         "واتس" to "com.whatsapp",
         "whatsapp" to "com.whatsapp",
         "واتساب بيزنس" to "com.whatsapp.w4b",
+        "واتساب اعمال" to "com.whatsapp.w4b",
+        "whatsapp business" to "com.whatsapp.w4b",
         "يوتيوب" to "com.google.android.youtube",
         "youtube" to "com.google.android.youtube",
         "خرايط" to "com.google.android.apps.maps",

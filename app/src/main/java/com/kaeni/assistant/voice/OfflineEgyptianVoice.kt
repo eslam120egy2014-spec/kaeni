@@ -2,15 +2,24 @@ package com.kaeni.assistant.voice
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -77,6 +86,26 @@ object OfflineEgyptianVoice {
     private var session: OrtSession? = null
 
     private val lock = Any()
+    private val lexiconLock = Any()
+
+    /** One download at a time; a second caller fails fast. */
+    private val downloading = AtomicBoolean(false)
+
+    /**
+     * Bumped by [deleteModel]. A download that started before a
+     * delete sees the change, aborts and cleans up instead of
+     * resurrecting the model the user just deleted.
+     */
+    @Volatile
+    private var downloadGeneration = 0L
+
+    /** Live download connection, disconnected by [deleteModel]. */
+    @Volatile
+    private var activeDownload: HttpURLConnection? = null
+
+    /** length+mtime stamp of a file whose SHA-256 already matched. */
+    @Volatile
+    private var verifiedStamp: String? = null
 
     fun modelFile(context: Context): File =
         File(File(context.filesDir, DIR_NAME), MODEL_NAME)
@@ -87,36 +116,150 @@ object OfflineEgyptianVoice {
     }
 
     /**
-     * Downloads the model once, reporting 0..1 progress. Verifies size and
-     * SHA-256 before keeping it; a bad download is deleted, never used.
-     * Blocking: call from a background dispatcher.
+     * Downloads the model once, resumable: an interrupted download
+     * keeps its .part file and the next attempt continues with a
+     * Range request (the SHA-256 is seeded from the bytes already
+     * on disk). Verifies size and SHA-256 before keeping it; a bad
+     * download is deleted, never used. Runs on IO; cancelling the
+     * caller disconnects the socket and stops the download (the
+     * .part stays for resume). A [deleteModel] during the download
+     * also disconnects it and the partial file is cleaned up,
+     * never resurrected.
      */
-    fun download(context: Context, onProgress: (Float) -> Unit): Result<Unit> {
+    suspend fun download(
+        context: Context,
+        onProgress: (Float) -> Unit
+    ): Result<Unit> {
+        if (!downloading.compareAndSet(false, true)) {
+            return Result.failure(
+                IllegalStateException("التحميل شغال أصلاً، استنى يخلص.")
+            )
+        }
+        val generation = downloadGeneration
+        try {
+            return withContext(Dispatchers.IO) {
+                downloadLocked(context, generation, onProgress)
+            }
+        } finally {
+            downloading.set(false)
+            activeDownload = null
+        }
+    }
+
+    private suspend fun downloadLocked(
+        context: Context,
+        generation: Long,
+        onProgress: (Float) -> Unit
+    ): Result<Unit> {
         val dir = File(context.filesDir, DIR_NAME)
         if (!dir.exists()) dir.mkdirs()
         val tmp = File(dir, "$MODEL_NAME.part")
         val target = File(dir, MODEL_NAME)
         var connection: HttpURLConnection? = null
+        fun deletedMidDownload(): Boolean = generation != downloadGeneration
+        // Cancelling the caller disconnects the socket so a
+        // blocked read stops now, not at the read timeout.
+        val cancelHandle = currentCoroutineContext()[Job]
+            ?.invokeOnCancellation {
+                try {
+                    connection?.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
         return try {
+            var existing = if (tmp.isFile) tmp.length() else 0L
+            if (existing > MODEL_BYTES) {
+                tmp.delete()
+                existing = 0L
+            }
+            if (existing == MODEL_BYTES) {
+                // A complete .part from an interrupted run: verify
+                // and accept it instead of asking the server for a
+                // range past the end (416) or deleting good bytes.
+                if (sha256(tmp) == MODEL_SHA256) {
+                    if (deletedMidDownload()) {
+                        tmp.delete()
+                        return Result.failure(
+                            IllegalStateException("اتمسح أثناء التحميل.")
+                        )
+                    }
+                    acceptPart(tmp, target)
+                    onProgress(1f)
+                    return Result.success(Unit)
+                }
+                tmp.delete()
+                existing = 0L
+            }
             connection = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 30_000
                 readTimeout = 60_000
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", "Kaeni-Android")
+                if (existing > 0L) {
+                    setRequestProperty("Range", "bytes=$existing-")
+                }
             }
-            if (connection.responseCode !in 200..299) {
+            activeDownload = connection
+            if (deletedMidDownload()) {
+                tmp.delete()
                 return Result.failure(
-                    IllegalStateException("التحميل اترفض (${connection.responseCode})")
+                    IllegalStateException("اتمسح أثناء التحميل.")
                 )
             }
+            val code = connection.responseCode
+            if (code == 416) {
+                // Server says the range is past the end but our
+                // .part is not the complete verified file: drop it
+                // so the next attempt starts clean instead of
+                // looping on 416 forever.
+                tmp.delete()
+                return Result.failure(
+                    IllegalStateException(
+                        "التحميل القديم مكانش سليم فاتمسح، دوس تحميل تاني."
+                    )
+                )
+            }
+            val append = existing > 0L &&
+                code == HttpURLConnection.HTTP_PARTIAL
+            if (code != HttpURLConnection.HTTP_OK && !append) {
+                return Result.failure(
+                    IllegalStateException("التحميل اترفض ($code)")
+                )
+            }
+            if (!append) existing = 0L
             val digest = MessageDigest.getInstance("SHA-256")
-            var done = 0L
-            connection.inputStream.use { input ->
-                tmp.outputStream().use { output ->
+            if (append) {
+                // Seed the hash with the resumed prefix.
+                tmp.inputStream().use { input ->
                     val buffer = ByteArray(64 * 1024)
                     while (true) {
                         val read = input.read(buffer)
                         if (read <= 0) break
+                        digest.update(buffer, 0, read)
+                    }
+                }
+            }
+            var done = existing
+            connection.inputStream.use { input ->
+                FileOutputStream(tmp, append).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        if (deletedMidDownload()) {
+                            throw IllegalStateException("اتمسح أثناء التحميل.")
+                        }
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        if (done + read > MODEL_BYTES) {
+                            // Hard cap while streaming: a wrong or
+                            // endless body must not fill the disk.
+                            tmp.delete()
+                            return Result.failure(
+                                IllegalStateException(
+                                    "الملف اللي نزل مش سليم فاتمسح، حمّله تاني."
+                                )
+                            )
+                        }
                         output.write(buffer, 0, read)
                         digest.update(buffer, 0, read)
                         done += read
@@ -124,33 +267,82 @@ object OfflineEgyptianVoice {
                     }
                 }
             }
-            val sha = digest.digest().joinToString("") { "%02x".format(it) }
-            if (done != MODEL_BYTES || sha != MODEL_SHA256) {
+            if (deletedMidDownload()) {
                 tmp.delete()
                 return Result.failure(
-                    IllegalStateException("الملف اللي نزل مش سليم، امسحه وحاول تاني")
+                    IllegalStateException("اتمسح أثناء التحميل.")
                 )
             }
-            synchronized(lock) {
-                closeSessionLocked()
-                if (target.exists()) target.delete()
-                if (!tmp.renameTo(target)) {
-                    tmp.copyTo(target, overwrite = true)
-                    tmp.delete()
-                }
+            val sha = digest.digest().joinToString("") { "%02x".format(it) }
+            if (done != MODEL_BYTES || sha != MODEL_SHA256) {
+                // Incomplete keeps the .part for resume; a complete
+                // but wrong file is deleted, never kept.
+                if (done >= MODEL_BYTES) tmp.delete()
+                return Result.failure(
+                    IllegalStateException(
+                        if (done >= MODEL_BYTES) {
+                            "الملف اللي نزل مش سليم فاتمسح، حمّله تاني."
+                        } else {
+                            "التحميل وقف قبل ما يكمل، دوس تحميل تاني وهيكمل من مكانه."
+                        }
+                    )
+                )
             }
+            acceptPart(tmp, target)
             Result.success(Unit)
-        } catch (e: Exception) {
-            tmp.delete()
+        } catch (e: CancellationException) {
+            // Keep the .part file: the next attempt resumes.
+            throw e
+        } catch (e: Throwable) {
+            // Keep a partial .part for resume unless the user
+            // deleted mid-download (then nothing may remain).
+            if (deletedMidDownload()) tmp.delete()
             Result.failure(e)
         } finally {
+            cancelHandle?.dispose()
             connection?.disconnect()
         }
     }
 
-    fun deleteModel(context: Context) {
+    private fun acceptPart(tmp: File, target: File) {
         synchronized(lock) {
             closeSessionLocked()
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            verifiedStamp = stampOf(target)
+        }
+    }
+
+    private fun stampOf(file: File): String =
+        "${file.length()}:${file.lastModified()}"
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun deleteModel(context: Context) {
+        // Stop any in-flight download first so it cannot resurrect
+        // the model after this delete.
+        downloadGeneration++
+        try {
+            activeDownload?.disconnect()
+        } catch (_: Throwable) {
+        }
+        synchronized(lock) {
+            closeSessionLocked()
+            verifiedStamp = null
             modelFile(context).delete()
             File(File(context.filesDir, DIR_NAME), "$MODEL_NAME.part").delete()
         }
@@ -163,7 +355,7 @@ object OfflineEgyptianVoice {
     private fun closeSessionLocked() {
         try {
             session?.close()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         session = null
     }
@@ -171,11 +363,37 @@ object OfflineEgyptianVoice {
     private fun session(context: Context): OrtSession {
         session?.let { return it }
         val env = OrtEnvironment.getEnvironment()
-        val options = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(2)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        val file = modelFile(context)
+        val created = try {
+            OrtSession.SessionOptions().use { options ->
+                options.setIntraOpNumThreads(2)
+                options.setOptimizationLevel(
+                    OrtSession.SessionOptions.OptLevel.ALL_OPT
+                )
+                env.createSession(file.absolutePath, options)
+            }
+        } catch (e: OrtException) {
+            // Same-size corruption would otherwise fail forever:
+            // isDownloaded only sees the size. Verify the hash on
+            // this failure path and delete a mismatching file so
+            // Settings offers a fresh download again. A matching
+            // hash means the runtime, not the file, is the problem:
+            // keep the model.
+            if (file.isFile && verifiedStamp != stampOf(file)) {
+                val ok = try {
+                    sha256(file) == MODEL_SHA256
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok) {
+                    verifiedStamp = stampOf(file)
+                } else {
+                    verifiedStamp = null
+                    file.delete()
+                }
+            }
+            throw e
         }
-        val created = env.createSession(modelFile(context).absolutePath, options)
         session = created
         return created
     }
@@ -212,9 +430,11 @@ object OfflineEgyptianVoice {
         speechRate: Float
     ): SynthesizedAudio? {
         if (!isDownloaded(context)) return null
-        val chunks = phonemize(context, text)
-        if (chunks.isEmpty()) return null
         return try {
+            // Phonemizing is inside the guard: a text edge case must
+            // fall back to the device voice, never crash the caller.
+            val chunks = phonemize(context, text)
+            if (chunks.isEmpty()) return null
             synchronized(lock) {
                 val env = OrtEnvironment.getEnvironment()
                 val sess = session(context)
@@ -249,7 +469,7 @@ object OfflineEgyptianVoice {
                         inputs.values.forEach {
                             try {
                                 it.close()
-                            } catch (_: Exception) {
+                            } catch (_: Throwable) {
                             }
                         }
                     }
@@ -261,7 +481,9 @@ object OfflineEgyptianVoice {
                     rmsEnvelope = computeRmsEnvelope(normalized)
                 )
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            // Includes native Errors (UnsatisfiedLinkError & co.):
+            // drop the session and let the device voice speak.
             synchronized(lock) { closeSessionLocked() }
             null
         }
@@ -343,22 +565,32 @@ object OfflineEgyptianVoice {
 
     private fun loadLexicon(context: Context): Map<String, List<Phone>> {
         lexicon?.let { return it }
-        val map = HashMap<String, List<Phone>>()
-        try {
-            context.assets.open(LEXICON_ASSET).bufferedReader(Charsets.UTF_8).useLines { lines ->
-                for (line in lines) {
-                    val tab = line.indexOf('\t')
-                    if (tab <= 0) continue
-                    val word = line.substring(0, tab).trim()
-                    val phones = parseIpa(line.substring(tab + 1).trim())
-                    if (word.isNotEmpty() && phones.isNotEmpty()) map[word] = phones
-                }
+        synchronized(lexiconLock) {
+            lexicon?.let { return it }
+            val map = HashMap<String, List<Phone>>()
+            try {
+                context.assets.open(LEXICON_ASSET)
+                    .bufferedReader(Charsets.UTF_8).useLines { lines ->
+                        for (line in lines) {
+                            val tab = line.indexOf('\t')
+                            if (tab <= 0) continue
+                            val word = line.substring(0, tab).trim()
+                            val phones =
+                                parseIpa(line.substring(tab + 1).trim())
+                            if (word.isNotEmpty() && phones.isNotEmpty()) {
+                                map[word] = phones
+                            }
+                        }
+                    }
+            } catch (_: Throwable) {
+                // Rule fallback still works without the lexicon.
             }
-        } catch (_: Exception) {
-            // Rule fallback still works without the lexicon.
+            // Never cache an empty lexicon: a transient asset read
+            // failure must not degrade pronunciation for the whole
+            // process lifetime; the next call retries.
+            if (map.isNotEmpty()) lexicon = map
+            return map
         }
-        lexicon = map
-        return map
     }
 
     /** IPA string with ˈ/ˌ stress and ː length -> phones (geminate = doubled). */
@@ -475,8 +707,14 @@ object OfflineEgyptianVoice {
     private fun wordPhones(word: String, lex: Map<String, List<Phone>>): List<Phone> {
         val w = word.trim()
         if (w.isEmpty()) return emptyList()
-        if (w.all { it.isDigit() || it == '.' || it == ',' }) {
+        if (w.all { it.isDigit() || it == '.' || it == ',' || it == '٫' || it == '٬' }) {
             return numberPhones(w, lex)
+        }
+        if (w.length > 1 && (w[0] == '-' || w[0] == '−') &&
+            w.drop(1).all { it.isDigit() || it == '.' || it == ',' }
+        ) {
+            val minus = lex["سالب"] ?: rulePhones("سالب")
+            return minus + numberPhones(w.drop(1), lex)
         }
         if (w.any { it in 'a'..'z' || it in 'A'..'Z' }) {
             return englishPhones(w.lowercase())
@@ -568,35 +806,42 @@ object OfflineEgyptianVoice {
         w.filterNot { it in 'ً'..'ٟ' || it == 'ٰ' || it == 'ـ' }
 
     private fun numberPhones(w: String, lex: Map<String, List<Phone>>): List<Phone> {
-        val value = w.replace(",", "").toDoubleOrNull() ?: return emptyList()
-        val whole = value.toLong()
+        // Arabic-Indic digits and separators count as digits too
+        // (wordPhones routes them here via Char.isDigit).
+        val ascii = buildString {
+            for (ch in w) {
+                when (ch) {
+                    in '٠'..'٩' -> append('0' + (ch - '٠'))
+                    in '۰'..'۹' -> append('0' + (ch - '۰'))
+                    '٫' -> append('.')
+                    ',', '٬' -> Unit
+                    else -> append(ch)
+                }
+            }
+        }
+        val dot = ascii.indexOf('.')
+        val wholePart = if (dot >= 0) ascii.substring(0, dot) else ascii
+        val fracPart = if (dot >= 0) ascii.substring(dot + 1) else ""
+        if (wholePart.isEmpty() && fracPart.isEmpty()) return emptyList()
+        if (wholePart.any { !it.isDigit() } ||
+            fracPart.any { !it.isDigit() }
+        ) {
+            return emptyList()
+        }
         val words = ArrayList<String>()
-        if (whole == 0L) words.add("صفر")
-        var rest = whole
-        if (rest >= 1000) {
-            val thousands = rest / 1000
-            words.add(
-                when (thousands) {
-                    1L -> "ألف"; 2L -> "ألفين"
-                    else -> "${smallNumberWord(thousands.toInt())} آلاف"
-                }
-            )
-            rest %= 1000
+        if (wholePart.length > 15) {
+            // Absurdly long digit strings (ids, codes): read them
+            // digit by digit instead of overflowing a Long/Double.
+            for (ch in wholePart) {
+                words.add(numberWords((ch - '0').toLong()).first())
+            }
+        } else {
+            words.addAll(numberWords(wholePart.toLongOrNull() ?: 0L))
         }
-        if (rest >= 100) {
-            words.add(
-                when (rest / 100) {
-                    1L -> "مية"; 2L -> "ميتين"
-                    else -> "${smallNumberWord((rest / 100).toInt())}مية"
-                }
-            )
-            rest %= 100
-        }
-        if (rest > 0) words.add(smallNumberWord(rest.toInt()))
-        val frac = ((value - whole) * 100).toInt()
+        val frac = fracPart.take(2).padEnd(2, '0').toIntOrNull() ?: 0
         if (frac > 0) {
             words.add("و")
-            words.add(smallNumberWord(frac))
+            words.addAll(numberWords(frac.toLong()))
         }
         return words.flatMap { word ->
             word.split(' ').flatMap { part ->
@@ -605,6 +850,68 @@ object OfflineEgyptianVoice {
         }
     }
 
+    /**
+     * Egyptian number words for 0..999,999,999,999,999 (pure,
+     * unit-tested). Larger values are read digit by digit by the
+     * caller; negative input is clamped to zero here and spoken
+     * with «سالب» by [wordPhones].
+     */
+    internal fun numberWords(value: Long): List<String> {
+        if (value <= 0L) return listOf("صفر")
+        if (value > 999_999_999_999_999L) {
+            return value.toString().map {
+                numberWords((it - '0').toLong()).first()
+            }
+        }
+        val scales = listOf(
+            Scale(1_000_000_000_000L, "تريليون", "تريليونين", "تريليونات"),
+            Scale(1_000_000_000L, "مليار", "مليارين", "مليارات"),
+            Scale(1_000_000L, "مليون", "مليونين", "ملايين"),
+            Scale(1_000L, "ألف", "ألفين", "آلاف")
+        )
+        val words = ArrayList<String>()
+        var rest = value
+        for (scale in scales) {
+            if (rest < scale.unit) continue
+            val group = (rest / scale.unit).toInt()
+            rest %= scale.unit
+            when (group) {
+                1 -> words.add(scale.one)
+                2 -> words.add(scale.two)
+                in 3..10 -> {
+                    words.addAll(underThousandWords(group))
+                    words.add(scale.many)
+                }
+                else -> {
+                    words.addAll(underThousandWords(group))
+                    words.add(scale.one)
+                }
+            }
+        }
+        if (rest > 0L) words.addAll(underThousandWords(rest.toInt()))
+        return words
+    }
+
+    private data class Scale(
+        val unit: Long,
+        val one: String,
+        val two: String,
+        val many: String
+    )
+
+    private fun underThousandWords(n: Int): List<String> {
+        val hundreds = listOf(
+            "", "مية", "ميتين", "تلتمية", "ربعمية", "خمسمية",
+            "ستمية", "سبعمية", "تمنمية", "تسعمية"
+        )
+        val words = ArrayList<String>()
+        if (n >= 100) words.add(hundreds[n / 100])
+        val rest = n % 100
+        if (rest > 0) words.add(smallNumberWord(rest))
+        return words
+    }
+
+    /** 0..99 only; callers decompose larger numbers first. */
     private fun smallNumberWord(n: Int): String {
         val ones = listOf(
             "", "واحد", "اتنين", "تلاتة", "أربعة", "خمسة", "ستة", "سبعة",
@@ -615,10 +922,11 @@ object OfflineEgyptianVoice {
             "", "", "عشرين", "تلاتين", "أربعين", "خمسين", "ستين",
             "سبعين", "تمانين", "تسعين"
         )
+        val safe = n.coerceIn(0, 99)
         return when {
-            n < 20 -> ones[n]
-            n % 10 == 0 -> tens[n / 10]
-            else -> "${ones[n % 10]} و${tens[n / 10]}"
+            safe < 20 -> ones[safe]
+            safe % 10 == 0 -> tens[safe / 10]
+            else -> "${ones[safe % 10]} و${tens[safe / 10]}"
         }
     }
 
