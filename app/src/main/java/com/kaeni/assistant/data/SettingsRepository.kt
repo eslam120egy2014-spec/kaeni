@@ -70,21 +70,29 @@ class SettingsRepository private constructor(context: Context) {
         val storedModel = safeString(KEY_MODEL_NAME, provider.defaultModel)
             .ifBlank { provider.defaultModel }
             .removePrefix("models/")
+        // One-time v2 upgrade (0.14.3): installs still on the old
+        // WEAK defaults move to the stronger default once. After
+        // the flag is set, re-picking lite/free is an explicit
+        // user choice and sticks forever.
+        val migrateWeakDefaults =
+            !safeBoolean(KEY_MODEL_MIGRATION_V2_DONE, false)
         val modelName = if (
-            migrateModels && provider == AiProvider.GEMINI &&
-            storedModel in RETIRED_GEMINI_MODELS
+            provider == AiProvider.GEMINI &&
+            ((migrateModels && storedModel in RETIRED_GEMINI_MODELS) ||
+                (migrateWeakDefaults &&
+                    storedModel == OLD_WEAK_GEMINI_DEFAULT))
         ) {
             AiProvider.GEMINI.defaultModel
         } else {
             storedModel
         }
-        // Microsoft Edge / Gemini cloud voices were removed completely.
-        // Drop their old preference keys so nothing stale lingers.
-        if (prefs.contains(KEY_USE_EDGE_TTS) || prefs.contains(KEY_USE_GEMINI_TTS)) {
+        // Microsoft Edge voice was removed completely and stays
+        // removed: drop its old keys. Gemini TTS keys are LIVE
+        // again (0.14.4, user's own free key) and are read below;
+        // an old stored choice/model/voice/style is preserved.
+        if (prefs.contains(KEY_USE_EDGE_TTS) || prefs.contains(KEY_EDGE_VOICE)) {
             prefs.edit()
                 .remove(KEY_USE_EDGE_TTS).remove(KEY_EDGE_VOICE)
-                .remove(KEY_USE_GEMINI_TTS).remove(KEY_GEMINI_TTS_MODEL)
-                .remove(KEY_GEMINI_TTS_VOICE).remove(KEY_GEMINI_TTS_STYLE)
                 .remove(KEY_TTS_DEFAULT_MIGRATED)
                 .apply()
         }
@@ -108,14 +116,29 @@ class SettingsRepository private constructor(context: Context) {
         } else {
             storedOpenRouterModel
         }
-        if (migrateModels) {
-            // Persist migrated values + flag together, confirmed, so
-            // the migration cannot silently re-run next launch.
+        // Same one-time rule for the persona: a stored prompt that
+        // is exactly the OLD default becomes the new default; any
+        // prompt the user edited himself is untouched.
+        val storedPrompt = safeString(
+            KEY_SYSTEM_PROMPT, KaeniSettings.DEFAULT_SYSTEM_PROMPT
+        )
+        val systemPrompt = when {
+            storedPrompt.isBlank() -> KaeniSettings.DEFAULT_SYSTEM_PROMPT
+            migrateWeakDefaults &&
+                storedPrompt.trim() == OLD_DEFAULT_SYSTEM_PROMPT ->
+                KaeniSettings.DEFAULT_SYSTEM_PROMPT
+            else -> storedPrompt
+        }
+        if (migrateModels || migrateWeakDefaults) {
+            // Persist migrated values + flags together, confirmed,
+            // so the migration cannot silently re-run next launch.
             prefs.edit()
                 .putString(KEY_MODEL_NAME, modelName)
                 .putString(KEY_GROQ_MODEL, groqModel)
                 .putString(KEY_OPENROUTER_MODEL, openRouterModel)
+                .putString(KEY_SYSTEM_PROMPT, systemPrompt)
                 .putBoolean(KEY_MODEL_MIGRATION_DONE, true)
+                .putBoolean(KEY_MODEL_MIGRATION_V2_DONE, true)
                 .commit()
         }
         return KaeniSettings(
@@ -131,10 +154,23 @@ class SettingsRepository private constructor(context: Context) {
             groqModel = groqModel,
             openRouterApiKey = SecurePrefs.getSecret(prefs, KEY_OPENROUTER_API_KEY),
             openRouterModel = openRouterModel,
-            systemPrompt = safeString(
-                KEY_SYSTEM_PROMPT, KaeniSettings.DEFAULT_SYSTEM_PROMPT
-            ).ifBlank { KaeniSettings.DEFAULT_SYSTEM_PROMPT },
+            systemPrompt = systemPrompt,
             voiceEngine = voiceEngine,
+            // Gemini TTS defaults ON (it only speaks with a Gemini
+            // key + network); a stored old value wins verbatim.
+            useGeminiTts = safeBoolean(KEY_USE_GEMINI_TTS, true),
+            geminiTtsChoiceExplicit =
+                safeBoolean(KEY_GEMINI_TTS_CHOICE_EXPLICIT, false),
+            geminiTtsModel = safeString(
+                KEY_GEMINI_TTS_MODEL, KaeniSettings.DEFAULT_GEMINI_TTS_MODEL
+            ).trim().removePrefix("models/")
+                .ifBlank { KaeniSettings.DEFAULT_GEMINI_TTS_MODEL },
+            geminiTtsVoice = safeString(
+                KEY_GEMINI_TTS_VOICE, KaeniSettings.DEFAULT_GEMINI_TTS_VOICE
+            ).trim().ifBlank { KaeniSettings.DEFAULT_GEMINI_TTS_VOICE },
+            geminiTtsStyle = safeString(
+                KEY_GEMINI_TTS_STYLE, KaeniSettings.DEFAULT_GEMINI_TTS_STYLE
+            ),
             serviceEnabledByUser = safeBoolean(KEY_SERVICE_ENABLED_BY_USER, true),
             deskModeEnabled = safeBoolean(KEY_DESK_MODE_ENABLED, false),
             wakeWordEnabled = safeBoolean(KEY_WAKE_WORD_ENABLED, false),
@@ -142,7 +178,7 @@ class SettingsRepository private constructor(context: Context) {
             // ordinary conversation/TV through the recognizer fallback;
             // strip them on migration, keep only real call phrases.
             wakeWords = normalizeWakeWords(safeString(KEY_WAKE_WORDS, "يا كائني")),
-            wakeSensitivity = safeFloat(KEY_WAKE_SENSITIVITY, 0.55f).coerceIn(0f, 1f),
+            wakeSensitivity = safeFloat(KEY_WAKE_SENSITIVITY, 0.45f).coerceIn(0f, 1f),
             customWakePhraseName = safeString(KEY_CUSTOM_WAKE_PHRASE, "يا كو")
                 .ifBlank { "يا كو" },
             wakeScreenOnCall = safeBoolean(KEY_WAKE_SCREEN_ON_CALL, true),
@@ -220,6 +256,23 @@ class SettingsRepository private constructor(context: Context) {
         }
         if (next.voiceEngine != old.voiceEngine) {
             editor.putString(KEY_VOICE_ENGINE, next.voiceEngine.name)
+        }
+        if (next.useGeminiTts != old.useGeminiTts) {
+            editor.putBoolean(KEY_USE_GEMINI_TTS, next.useGeminiTts)
+        }
+        if (next.geminiTtsChoiceExplicit != old.geminiTtsChoiceExplicit) {
+            editor.putBoolean(
+                KEY_GEMINI_TTS_CHOICE_EXPLICIT, next.geminiTtsChoiceExplicit
+            )
+        }
+        if (next.geminiTtsModel != old.geminiTtsModel) {
+            editor.putString(KEY_GEMINI_TTS_MODEL, next.geminiTtsModel)
+        }
+        if (next.geminiTtsVoice != old.geminiTtsVoice) {
+            editor.putString(KEY_GEMINI_TTS_VOICE, next.geminiTtsVoice)
+        }
+        if (next.geminiTtsStyle != old.geminiTtsStyle) {
+            editor.putString(KEY_GEMINI_TTS_STYLE, next.geminiTtsStyle)
         }
         if (next.serviceEnabledByUser != old.serviceEnabledByUser) {
             editor.putBoolean(KEY_SERVICE_ENABLED_BY_USER, next.serviceEnabledByUser)
@@ -306,8 +359,12 @@ class SettingsRepository private constructor(context: Context) {
             .ifBlank { KaeniSettings.DEFAULT_OPENROUTER_MODEL },
         systemPrompt = s.systemPrompt.trim()
             .ifBlank { KaeniSettings.DEFAULT_SYSTEM_PROMPT },
+        geminiTtsModel = s.geminiTtsModel.trim().removePrefix("models/")
+            .ifBlank { KaeniSettings.DEFAULT_GEMINI_TTS_MODEL },
+        geminiTtsVoice = s.geminiTtsVoice.trim()
+            .ifBlank { KaeniSettings.DEFAULT_GEMINI_TTS_VOICE },
         wakeWords = normalizeWakeWords(s.wakeWords),
-        wakeSensitivity = finiteOr(s.wakeSensitivity, 0.55f).coerceIn(0f, 1f),
+        wakeSensitivity = finiteOr(s.wakeSensitivity, 0.45f).coerceIn(0f, 1f),
         customWakePhraseName = s.customWakePhraseName.trim().ifBlank { "يا كو" },
         sleepBrightness = finiteOr(s.sleepBrightness, 0.06f).coerceIn(0.01f, 0.5f),
         awakeBrightness = finiteOr(s.awakeBrightness, 0.70f).coerceIn(0.2f, 1.0f),
@@ -349,9 +406,21 @@ class SettingsRepository private constructor(context: Context) {
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
         private const val KEY_VOICE_ENGINE = "voice_engine"
         private const val KEY_MODEL_MIGRATION_DONE = "model_migration_v1_done"
-        // Removed cloud-voice keys, kept only so the migration above can
-        // delete them from old installs.
+        private const val KEY_MODEL_MIGRATION_V2_DONE =
+            "model_migration_v2_weak_defaults_done"
+        // The pre-0.14.3 default brain: weakest tier on the key.
+        private const val OLD_WEAK_GEMINI_DEFAULT = "gemini-3.5-flash-lite"
+        // Exact pre-0.14.3 default persona, for the one-time swap.
+        private const val OLD_DEFAULT_SYSTEM_PROMPT =
+            "أنت \"كائني\"، مساعد صوتي ذكي ولطيف على شكل روبوت صغير عايش على مكتب المستخدم. " +
+                "اتكلم دايماً بالعامية المصرية الطبيعية الودودة والذكية (لهجة قاهرية يومية طبيعية). " +
+                "ردودك قصيرة جداً وواضحة ومناسبة للنطق الصوتي: جملة أو اتنين بالكتير، إلا لو المستخدم طلب تفاصيل صراحة. " +
+                "ممنوع تستخدم علامات تنسيق زي النجوم أو الهاشتاج أو الإيموجي أو القوائم النقطية لأن ردك بيتقرأ بصوت مسموع."
+        // Gemini TTS keys (live since 0.14.4; same names as the
+        // pre-removal install so an old choice survives upgrade).
         private const val KEY_USE_GEMINI_TTS = "use_gemini_tts"
+        private const val KEY_GEMINI_TTS_CHOICE_EXPLICIT =
+            "gemini_tts_choice_explicit"
         private const val KEY_USE_EDGE_TTS = "use_edge_tts"
         private const val KEY_EDGE_VOICE = "edge_voice"
         private const val KEY_TTS_DEFAULT_MIGRATED = "tts_default_migrated_v1"

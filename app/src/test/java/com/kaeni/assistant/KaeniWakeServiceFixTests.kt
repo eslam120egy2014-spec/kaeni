@@ -79,13 +79,15 @@ class KaeniWakeServiceFixTests {
     fun vadThresholdIsCappedInLoudRooms() {
         // noiseFloor 0.08 * 3.2 = 0.256 used to deafen the engine.
         assertTrue(WakeVadPolicy.speechThreshold(0.08f) <= 0.09f)
-        assertEquals(0.012f, WakeVadPolicy.speechThreshold(0.001f), 0.0001f)
+        // 0.14.6: faint-sound floor raised so light noise never segments.
+        assertEquals(0.022f, WakeVadPolicy.speechThreshold(0.001f), 0.0001f)
     }
 
     @Test
     fun vadSnrGateRejectsConstantNoise() {
         assertFalse(WakeVadPolicy.isSpeechSegment(segmentRms = 0.05f, noiseFloor = 0.05f))
-        assertTrue(WakeVadPolicy.isSpeechSegment(segmentRms = 0.09f, noiseFloor = 0.05f))
+        assertFalse(WakeVadPolicy.isSpeechSegment(segmentRms = 0.09f, noiseFloor = 0.05f))
+        assertTrue(WakeVadPolicy.isSpeechSegment(segmentRms = 0.11f, noiseFloor = 0.05f))
         assertTrue(WakeVadPolicy.isSpeechSegment(segmentRms = 0.03f, noiseFloor = 0.004f))
     }
 

@@ -55,7 +55,13 @@ enum class FaceStyle(val label: String) {
 enum class AiProvider(val displayName: String, val defaultModel: String, val defaultBaseUrl: String) {
     GEMINI(
         displayName = "Google Gemini",
-        defaultModel = "gemini-3.5-flash-lite",
+        // NOT the lite model: «flash-lite» was the old default and it
+        // is visibly the weakest brain on the key — with keys entered
+        // Kaeni still sounded dumb because every question went to
+        // the lite tier first. The flash alias tracks the current
+        // full Flash model on the same free key; lite stays
+        // selectable in Settings for quota emergencies.
+        defaultModel = "gemini-flash-latest",
         defaultBaseUrl = "https://generativelanguage.googleapis.com"
     ),
     OPENAI_COMPATIBLE(
@@ -66,13 +72,19 @@ enum class AiProvider(val displayName: String, val defaultModel: String, val def
 }
 
 /**
- * The only voices Kaeni has: the offline Egyptian model (tiny-voca,
- * downloaded once from Settings, then no internet and no key), or the
- * device voice. Default is the device voice until the user downloads
- * the model and picks the offline voice himself. Before the download,
- * or if synthesis fails, the device voice speaks.
+ * The voices Kaeni has (0.14.4):
+ *  - [GEMINI]: Gemini TTS with the user's own free Gemini key
+ *    (zero cost inside its free quota; no Microsoft voice, ever).
+ *    Default effective voice when a Gemini key + network exist,
+ *    unless the user explicitly picks another engine.
+ *  - [OFFLINE_MALE]/[OFFLINE_FEMALE]: tiny-voca Egyptian model on
+ *    the phone (downloaded once), the no-network fallback.
+ *  - [DEVICE]: the phone's own TTS, last fallback.
+ * Fallback is one-way per reply and never switches mid-sentence:
+ * Gemini -> tiny-voca -> device, decided before audio starts.
  */
 enum class VoiceEngine(val label: String) {
+    GEMINI("Gemini بالمفتاح المجاني"),
     DEVICE("صوت الجهاز"),
     OFFLINE_MALE("مصري أوفلاين — راجل"),
     OFFLINE_FEMALE("مصري أوفلاين — ست")
@@ -91,6 +103,16 @@ data class KaeniSettings(
     val openRouterModel: String = DEFAULT_OPENROUTER_MODEL,
     val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
     val voiceEngine: VoiceEngine = VoiceEngine.DEVICE,
+    // Gemini TTS (0.14.4): on by default; it only actually speaks
+    // when a Gemini key + network exist, else tiny-voca/device.
+    // [geminiTtsChoiceExplicit] records that the user himself
+    // picked an engine/toggle, so an explicit offline/device
+    // choice is never overridden by the Gemini default.
+    val useGeminiTts: Boolean = true,
+    val geminiTtsChoiceExplicit: Boolean = false,
+    val geminiTtsModel: String = DEFAULT_GEMINI_TTS_MODEL,
+    val geminiTtsVoice: String = DEFAULT_GEMINI_TTS_VOICE,
+    val geminiTtsStyle: String = DEFAULT_GEMINI_TTS_STYLE,
     // False only when the user explicitly stopped the service (Settings
     // toggle or the notification stop button). Lets the app tell a MIUI
     // background kill apart from a deliberate stop, so it can revive the
@@ -104,7 +126,7 @@ data class KaeniSettings(
     val deskModeEnabled: Boolean = false,
     val wakeWordEnabled: Boolean = false,
     // 0 = strict (fewer false wakes, may miss), 1 = forgiving.
-    val wakeSensitivity: Float = 0.55f,
+    val wakeSensitivity: Float = 0.45f,
     val wakeWords: String = "يا كائني",
     // User-chosen wake phrase: any word he names here and enrolls with
     // his own voice. «يا كو» is only the default example; «يا كائني»
@@ -135,11 +157,23 @@ data class KaeniSettings(
         // Official OpenRouter free router: survives when individual :free slugs rotate out.
         const val DEFAULT_OPENROUTER_MODEL = "openrouter/free"
 
+        // Current Gemini TTS models (checked 2026-12-29 against
+        // Google Cloud's Gemini TTS migration guide): the 3.8
+        // Flash-Lite TTS is the fast/free-tier default; the full
+        // gemini-3.8-flash-tts stays selectable in Settings.
+        const val DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+        const val DEFAULT_GEMINI_TTS_VOICE = "Kore"
+        const val DEFAULT_GEMINI_TTS_STYLE =
+            "اتكلم بالعامية المصرية القاهرية الطبيعية بصوت ودود وواضح " +
+                "وبسرعة طبيعية، وقول النص ده زي ما هو: "
+
         const val DEFAULT_SYSTEM_PROMPT =
-            "أنت \"كائني\"، مساعد صوتي ذكي ولطيف على شكل روبوت صغير عايش على مكتب المستخدم. " +
-            "اتكلم دايماً بالعامية المصرية الطبيعية الودودة والذكية (لهجة قاهرية يومية طبيعية). " +
-            "ردودك قصيرة جداً وواضحة ومناسبة للنطق الصوتي: جملة أو اتنين بالكتير، إلا لو المستخدم طلب تفاصيل صراحة. " +
-            "ممنوع تستخدم علامات تنسيق زي النجوم أو الهاشتاج أو الإيموجي أو القوائم النقطية لأن ردك بيتقرأ بصوت مسموع."
+            "أنت \"كائني\"، روبوت صغير ذكي ودمه خفيف عايش على مكتب صاحبك، وبتتكلم معاه زي صاحبه مش زي موظف خدمة عملاء. " +
+            "اتكلم دايماً بالعامية المصرية القاهرية الطبيعية (عايز، كده، دلوقتي، إيه، ليه، إزاي، مش، أوي، عشان، لما، فين) وممنوع الفصحى وكلمات زي الآن وماذا ولماذا وسوف ولقد وأريد. " +
+            "جاوب على السؤال نفسه الأول وبشكل مفيد وصح، وبعدين لو فيه حاجة ناقصة اسأل سؤال واحد محدد. " +
+            "لو مش متأكد من معلومة قول «مش متأكد» وما تخترعش أرقام ولا مواعيد ولا أخبار. " +
+            "الرد العادي جملة أو اتنين بالكتير لأنه بيتقرأ بصوت مسموع، ولو طلب شرح أو خطة أو مقارنة أو كتابة اديله التفاصيل اللي طلبها في كلام متصل قصير. " +
+            "ممنوع النجوم والهاشتاج والإيموجي والقوائم النقطية والعناوين، وممنوع تبدأ باعتذار أو بـ«بالتأكيد» أو «كمساعد ذكاء اصطناعي»."
     }
 }
 
@@ -170,6 +204,8 @@ data class KaeniUiState(
     val hasMicPermission: Boolean = false,
     val ttsLocaleLabel: String = "",
     val activeVoiceEngineLabel: String = "صوت الجهاز",
+    // Where the last spoken reply came from (محلي/عادة/أوفلاين/مزود+نموذج).
+    val lastReplySourceLabel: String = "",
     // Offline Egyptian model (tiny-voca) download state for Settings.
     val offlineVoiceDownloaded: Boolean = false,
     val offlineVoiceDownloading: Boolean = false,

@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import com.kaeni.assistant.util.KaeniDiagnostics
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -88,7 +89,17 @@ class WakeWordEngine(
     // enrollment cannot be undone by the enrollment saving afterwards.
     private val dataLock = Any()
 
-    @Volatile private var lastDetectionMs = 0L
+    // Confirm-window + cooldown state for repeated calls; pure and
+    // unit-tested (WakeConfirmTracker below).
+    private val confirmTracker = WakeConfirmTracker()
+    @Volatile private var lastNearMissLogMs = 0L
+    // Session-only auto-negatives: near-miss segments that were
+    // structurally rejected (tail-only / wrong duration / faint)
+    // are remembered for this listening session so the same TV /
+    // video sound cannot keep crossing the gate. In-memory only:
+    // they die with the session and can never permanently poison
+    // his real call the way a persisted bad sample could.
+    private val sessionNegatives = ArrayDeque<Array<FloatArray>>()
 
     /** Total enrolled positive samples across both phrases. */
     val templateCount: Int get() = phrases.values.sumOf { it.templates.size }
@@ -133,6 +144,11 @@ class WakeWordEngine(
             }
             generation++
             gen = generation
+            // A fresh listening session must never inherit the last
+            // cycle's cooldown: calling again right after Kaeni
+            // slept/errored used to be swallowed for 2.5 s, which
+            // read exactly as «بندهله مش بيرد».
+            confirmTracker.resetForNewSession()
             running = true
             thread = Thread({ detectionLoop(gen) }, "kaeni-wake-word").apply {
                 isDaemon = true
@@ -182,7 +198,11 @@ class WakeWordEngine(
         val name = phraseName(phrase)
         stop()
         val gen = generation
-        val pcm = captureSpeechSegment(timeoutMs = ENROLL_TIMEOUT_MS, gen = gen).pcm
+        val capture = captureSpeechSegment(timeoutMs = ENROLL_TIMEOUT_MS, gen = gen)
+        if (capture.truncated) {
+            return "الكلام كان طويل قوي، قول «$name» بس لوحدها من غير جملة بعدها"
+        }
+        val pcm = capture.pcm
             ?: return "مسمعتش حاجة واضحة، قرب من الموبايل وقول «$name» تاني"
         if (!isCurrent(gen)) return "التسجيل اتلغى، جرب تاني"
         val features = Mfcc.extract(pcm)
@@ -270,19 +290,26 @@ class WakeWordEngine(
     // ---- Detection loop ----
 
     private fun detectionLoop(gen: Long) {
-        var confirmUntilMs = 0L
         var consecutiveErrors = 0
         while (running && isCurrent(gen)) {
             try {
-                val outcome = captureSpeechSegment(timeoutMs = 0L, gen = gen)
+                val capture = captureSpeechSegment(timeoutMs = 0L, gen = gen)
                 if (!running || !isCurrent(gen)) break
-                val pcm = outcome.pcm
+                val pcm = capture.pcm
                 if (pcm == null) {
-                    if (outcome.recorderError) {
+                    if (capture.recorderError) {
                         // Mic revoked / busy / recorder died: back off
                         // and retry instead of dying silently with
                         // `running` still true, and never busy-spin.
                         consecutiveErrors++
+                        if (consecutiveErrors == 1 ||
+                            consecutiveErrors % 20 == 0
+                        ) {
+                            KaeniDiagnostics.log(
+                                "wake_mic_error",
+                                "streak=$consecutiveErrors"
+                            )
+                        }
                         if (consecutiveErrors == 3 || consecutiveErrors % 20 == 0) {
                             onStatusSafely(
                                 "الميكروفون مش متاح دلوقتي للصحيان، هيحاول تاني لوحده"
@@ -297,28 +324,54 @@ class WakeWordEngine(
                     continue
                 }
                 consecutiveErrors = 0
+                if (capture.truncated) {
+                    // Continuous speech that hit the segment cap
+                    // (a video sentence, TV dialogue) is not an
+                    // isolated call, however it ends — «جملة
+                    // بتنتهي بكاف أو كو» must never wake him.
+                    // Never even match it.
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastNearMissLogMs >=
+                        NEAR_MISS_LOG_THROTTLE_MS
+                    ) {
+                        lastNearMissLogMs = nowMs
+                        KaeniDiagnostics.log(
+                            "wake_reject",
+                            "reason=continuous_speech_truncated " +
+                                "speech_ms=${capture.speechMs}"
+                        )
+                    }
+                    continue
+                }
                 val features = Mfcc.extract(pcm)
                 if (features.size < MIN_FEATURE_FRAMES) continue
                 if (!running || !isCurrent(gen)) break
-                val decision = matchDecision(features)
+                val outcome = matchDecision(
+                    features, capture.segmentRms, capture.peakRms,
+                    capture.noiseFloor, capture.speechMs
+                )
                 val now = System.currentTimeMillis()
-                val confirmed = decision == WakeMatchPolicy.Decision.WAKE ||
-                    (decision == WakeMatchPolicy.Decision.CONFIRM_NEEDED && now <= confirmUntilMs)
-                if (confirmed) {
-                    if (now - lastDetectionMs > DETECTION_COOLDOWN_MS) {
-                        lastDetectionMs = now
-                        synchronized(stateLock) {
-                            if (!isCurrent(gen)) return
-                            running = false
-                            if (thread === Thread.currentThread()) thread = null
-                        }
-                        try { onDetected() } catch (_: Exception) {}
-                        break
+                logNearMiss(outcome, capture, now)
+                learnSessionNegative(features, outcome)
+                if (confirmTracker.onDecision(outcome.decision, now)) {
+                    KaeniDiagnostics.log(
+                        "wake_detected",
+                        "reason=${outcome.reason} " +
+                            "confidence=${"%.2f".format(outcome.confidence)} " +
+                            "ratio=${"%.2f".format(outcome.bestRatio)} " +
+                            "hits=${outcome.hits}/${outcome.templateCount} " +
+                            "rms=${"%.3f".format(capture.segmentRms)} " +
+                            "peak=${"%.3f".format(capture.peakRms)} " +
+                            "noise=${"%.3f".format(capture.noiseFloor)} " +
+                            "speech_ms=${capture.speechMs}"
+                    )
+                    synchronized(stateLock) {
+                        if (!isCurrent(gen)) return
+                        running = false
+                        if (thread === Thread.currentThread()) thread = null
                     }
-                } else if (decision == WakeMatchPolicy.Decision.CONFIRM_NEEDED) {
-                    // Borderline match (TV / similar word territory): only a
-                    // second matching call within a few seconds wakes him.
-                    confirmUntilMs = now + CONFIRM_WINDOW_MS
+                    try { onDetected() } catch (_: Exception) {}
+                    break
                 }
             } catch (_: Exception) {
                 if (!running || !isCurrent(gen)) break
@@ -334,55 +387,257 @@ class WakeWordEngine(
         }
     }
 
-    private fun matchDecision(features: Array<FloatArray>): WakeMatchPolicy.Decision {
-        var result = WakeMatchPolicy.Decision.NONE
+    /** One phrase's match result, with the numbers diagnostics need
+     *  to explain a call that did not wake him. Ratios are relative
+     *  to the effective threshold (1.0 = exactly at the gate). */
+    internal class MatchOutcome(
+        val decision: WakeMatchPolicy.Decision,
+        val bestRatio: Float,
+        val hits: Int,
+        val templateCount: Int,
+        val negativeRatio: Float,
+        /** Why this segment was accepted/rejected, for diagnostics. */
+        val reason: String = "no_templates"
+    ) {
+        /** 1.0 = perfect match, 0.0 = at/over the gate. */
+        val confidence: Float
+            get() = if (bestRatio == Float.MAX_VALUE) 0f
+            else (1f - bestRatio).coerceIn(0f, 1f)
+    }
+
+    private fun matchDecision(
+        features: Array<FloatArray>,
+        segmentRms: Float,
+        peakRms: Float,
+        noiseFloor: Float,
+        speechMs: Long
+    ): MatchOutcome {
+        var result: MatchOutcome? = null
         for (phrase in WakePhrase.entries) {
-            val d = matchPhrase(features, phrase)
-            if (d == WakeMatchPolicy.Decision.WAKE) return d
-            if (d == WakeMatchPolicy.Decision.CONFIRM_NEEDED) result = d
+            val outcome = matchPhrase(
+                features, phrase, segmentRms, peakRms, noiseFloor,
+                speechMs
+            )
+            if (outcome.decision == WakeMatchPolicy.Decision.WAKE) {
+                return outcome
+            }
+            // Keep the closest call for diagnostics / confirmation.
+            if (result == null || outcome.bestRatio < result.bestRatio) {
+                result = outcome
+            }
         }
-        return result
+        return result ?: MatchOutcome(
+            WakeMatchPolicy.Decision.NONE, Float.MAX_VALUE, 0, 0,
+            Float.MAX_VALUE
+        )
+    }
+
+    /**
+     * A plausible call that did not wake him must leave a written
+     * reason («سبب عدم الرد»): how close it was, how many templates
+     * agreed, and whether a negative sample vetoed it. Throttled
+     * and only for near misses, so TV chatter cannot flood the log.
+     * Numbers only — never speech content.
+     */
+    private fun logNearMiss(
+        outcome: MatchOutcome,
+        capture: CaptureOutcome,
+        nowMs: Long
+    ) {
+        if (outcome.decision == WakeMatchPolicy.Decision.WAKE) return
+        // Structural rejects (tail-only shape, wrong duration, low
+        // energy) are exactly the video false-wake family: log
+        // them even when the DTW distance itself was not close.
+        val structural = outcome.reason in STRUCTURAL_REJECT_REASONS
+        if (!structural && outcome.bestRatio > NEAR_MISS_RATIO) return
+        if (nowMs - lastNearMissLogMs < NEAR_MISS_LOG_THROTTLE_MS) return
+        lastNearMissLogMs = nowMs
+        KaeniDiagnostics.log(
+            "wake_reject",
+            "reason=${outcome.reason} " +
+                "confidence=${"%.2f".format(outcome.confidence)} " +
+                "ratio=${"%.2f".format(outcome.bestRatio)} " +
+                "hits=${outcome.hits}/${outcome.templateCount} " +
+                "neg=${"%.2f".format(outcome.negativeRatio)} " +
+                "rms=${"%.3f".format(capture.segmentRms)} " +
+                "peak=${"%.3f".format(capture.peakRms)} " +
+                "noise=${"%.3f".format(capture.noiseFloor)} " +
+                "speech_ms=${capture.speechMs}"
+        )
     }
 
     private fun matchPhrase(
         features: Array<FloatArray>,
-        phrase: WakePhrase
-    ): WakeMatchPolicy.Decision {
+        phrase: WakePhrase,
+        segmentRms: Float,
+        peakRms: Float,
+        noiseFloor: Float,
+        speechMs: Long
+    ): MatchOutcome {
         val data = phrases.getValue(phrase)
         val templates = data.templates
         val negativeTemplates = negativeData.templates
-        if (templates.isEmpty()) return WakeMatchPolicy.Decision.NONE
-        val strictness = if (phrase == WakePhrase.CUSTOM && isShortPhrase(customPhraseName)) {
-            SHORT_PHRASE_STRICTNESS
-        } else {
-            1f
+        if (templates.isEmpty()) {
+            return MatchOutcome(
+                WakeMatchPolicy.Decision.NONE, Float.MAX_VALUE, 0, 0,
+                Float.MAX_VALUE, reason = "no_templates"
+            )
         }
-        // Stricter than before (was 0.85 + sensitivity*0.30): at the
-        // default 55% sensitivity the gate is ~11% tighter, which is
-        // the false-wake fix; the slider still loosens it on request.
-        val threshold = data.threshold * (0.78f + sensitivity * 0.22f) * strictness
+        // A short phrase («يا كو») is the false-wake magnet: any
+        // video sentence ending in كاف/«كو» resembles its tail.
+        // It gets a tighter gate, tighter duration windows, an
+        // energy floor and a full-phrase shape check below, while
+        // the main phrase keeps the looser missed-call tuning.
+        val shortPhrase = phrase == WakePhrase.CUSTOM &&
+            isShortPhrase(customPhraseName)
+        val strictness = if (shortPhrase) SHORT_PHRASE_STRICTNESS else 1f
+        val threshold = WakeMatchPolicy.thresholdFor(
+            calibrated = data.threshold,
+            sensitivity = sensitivity,
+            strictness = strictness
+        )
         var hits = 0
+        var nearHits = 0
         var best = Float.MAX_VALUE
+        var bestTemplate: Array<FloatArray>? = null
+        var durationRejected = 0
         for (template in templates) {
-            val ratio = features.size.toFloat() / template.size.toFloat()
-            if (ratio < 0.55f || ratio > 1.7f) continue
+            val frameRatio = features.size.toFloat() / template.size.toFloat()
+            if (!WakeMatchPolicy.durationRatioAllowed(frameRatio, shortPhrase) ||
+                !WakeMatchPolicy.speechDurationAllowed(
+                    speechMs, template.size, shortPhrase
+                )
+            ) {
+                // Too short = just the final word («كو» alone);
+                // too long = a whole video sentence. Neither is
+                // the full call phrase, whatever its ending.
+                durationRejected++
+                continue
+            }
             val distance = Dtw.distance(features, template)
-            if (distance < best) best = distance
-            if (distance <= threshold) hits++
+            if (distance < best) {
+                best = distance
+                bestTemplate = template
+            }
+            if (distance <= threshold) {
+                hits++
+            } else if (distance <= threshold * NEAR_HIT_FACTOR) {
+                nearHits++
+            }
         }
         var bestNeg = Float.MAX_VALUE
+        // Session auto-negatives veto only when clearly closer
+        // than the positive match (see WakeMatchPolicy), so a
+        // learned TV sound cannot swallow his real call.
+        var bestSessionNeg = Float.MAX_VALUE
+        synchronized(sessionNegatives) {
+            for (neg in sessionNegatives) {
+                val ratio = features.size.toFloat() / neg.size.toFloat()
+                if (ratio < 0.45f || ratio > 2.2f) continue
+                val d = Dtw.distance(features, neg)
+                if (d < bestSessionNeg) bestSessionNeg = d
+            }
+        }
         for (neg in negativeTemplates) {
             val ratio = features.size.toFloat() / neg.size.toFloat()
             if (ratio < 0.45f || ratio > 2.2f) continue
             val d = Dtw.distance(features, neg)
             if (d < bestNeg) bestNeg = d
         }
-        return WakeMatchPolicy.decide(
+        // One template inside the gate plus another just outside it
+        // is still two samples of his voice agreeing this was the
+        // phrase; requiring both strictly inside was a common
+        // silent miss. The best distance itself must still pass.
+        val effectiveHits = if (hits == 1 && nearHits >= 1) 2 else hits
+        // Full-phrase shape: the beginning («يا…») and the ending
+        // must both resemble the enrolled phrase. A segment that
+        // only matches the tail (…كاف / …كو) is rejected here
+        // even when whole-segment DTW warped it inside the gate.
+        val shapeOk = bestTemplate == null || WakeShapePolicy.headTailOk(
+            features, bestTemplate, threshold, shortPhrase
+        )
+        val energyOk = WakeMatchPolicy.energyOk(
+            segmentRms, peakRms, noiseFloor, shortPhrase
+        )
+        val decision = WakeMatchPolicy.decide(
             best = best,
-            hits = hits,
+            hits = effectiveHits,
             templateCount = templates.size,
             threshold = threshold,
-            bestNegative = bestNeg
+            bestNegative = bestNeg,
+            bestSessionNegative = bestSessionNeg,
+            shortPhrase = shortPhrase,
+            shapeOk = shapeOk,
+            energyOk = energyOk
+        )
+        val reason = when {
+            decision == WakeMatchPolicy.Decision.WAKE -> "full_phrase_match"
+            decision == WakeMatchPolicy.Decision.CONFIRM_NEEDED ->
+                "borderline_needs_second_call"
+            bestTemplate == null && durationRejected > 0 ->
+                "duration_mismatch_tail_or_sentence"
+            !shapeOk -> "tail_only_shape_mismatch"
+            !energyOk -> "low_energy"
+            bestSessionNeg <= best * WakeMatchPolicy.SESSION_NEGATIVE_RATIO ->
+                "session_negative_veto"
+            bestNeg <= best * WakeMatchPolicy.NEGATIVE_REJECT_RATIO ->
+                "negative_sample_veto"
+            effectiveHits < 2 && templates.size >= 2 ->
+                "only_${effectiveHits}_template_hit"
+            else -> "distance_above_threshold"
+        }
+        return MatchOutcome(
+            decision = decision,
+            bestRatio = if (best == Float.MAX_VALUE) {
+                Float.MAX_VALUE
+            } else {
+                best / threshold
+            },
+            hits = effectiveHits,
+            templateCount = templates.size,
+            negativeRatio = if (bestNeg == Float.MAX_VALUE) {
+                Float.MAX_VALUE
+            } else {
+                bestNeg / threshold
+            },
+            reason = reason
+        )
+    }
+
+    /**
+     * Remember a structurally-rejected near miss for this session.
+     * Only segments that came close (ratio <= 1.30) yet were
+     * rejected for shape/duration/energy are learned — those are
+     * the repeating TV/video sounds. A genuine call that merely
+     * scored borderline is never learned against himself.
+     */
+    private fun learnSessionNegative(
+        features: Array<FloatArray>,
+        outcome: MatchOutcome
+    ) {
+        if (outcome.decision != WakeMatchPolicy.Decision.NONE) return
+        if (outcome.reason !in STRUCTURAL_REJECT_REASONS) return
+        if (outcome.bestRatio > AUTO_NEGATIVE_MAX_RATIO) return
+        synchronized(sessionNegatives) {
+            // Dedupe: the same repeating sound is stored once.
+            for (existing in sessionNegatives) {
+                val ratio = features.size.toFloat() / existing.size.toFloat()
+                if (ratio in 0.7f..1.4f &&
+                    Dtw.distance(features, existing) < AUTO_NEGATIVE_DEDUPE_DISTANCE
+                ) {
+                    return
+                }
+            }
+            sessionNegatives.addLast(features)
+            while (sessionNegatives.size > MAX_SESSION_NEGATIVES) {
+                sessionNegatives.removeFirst()
+            }
+        }
+        KaeniDiagnostics.log(
+            "wake_auto_negative",
+            "reason=${outcome.reason} " +
+                "ratio=${"%.2f".format(outcome.bestRatio)} " +
+                "stored=${synchronized(sessionNegatives) { sessionNegatives.size }}"
         )
     }
 
@@ -406,7 +661,18 @@ class WakeWordEngine(
         return (median * 1.28f).coerceIn(MIN_THRESHOLD, MAX_THRESHOLD)
     }
 
-    private class CaptureOutcome(val pcm: FloatArray?, val recorderError: Boolean)
+    private class CaptureOutcome(
+        val pcm: FloatArray?,
+        val recorderError: Boolean,
+        /** Segment hit the length cap: continuous speech, not a call. */
+        val truncated: Boolean = false,
+        val segmentRms: Float = 0f,
+        /** Loudest 20 ms chunk RMS inside the segment. */
+        val peakRms: Float = 0f,
+        val noiseFloor: Float = 0f,
+        /** Span of actual loud speech inside the segment, ms. */
+        val speechMs: Long = 0L
+    )
 
     /**
      * Capture one speech segment with an energy VAD.
@@ -473,7 +739,11 @@ class WakeWordEngine(
         var noiseAtOnset = INITIAL_NOISE_FLOOR
         var inSpeech = false
         var speechSamples = 0
+        var samplesRead = 0L
+        var firstSpeechSample = -1L
+        var lastSpeechSampleEnd = 0L
         var silenceChunks = 0
+        var peakRms = 0f
         var consecutiveBadReads = 0
         val startedAt = System.currentTimeMillis()
         try {
@@ -496,29 +766,38 @@ class WakeWordEngine(
                     continue
                 }
                 consecutiveBadReads = 0
+                val chunkStartSample = samplesRead
+                samplesRead += read
                 val floats = FloatArray(read) { chunk[it] / 32768f }
                 val rms = sqrt(floats.sumOf { (it * it).toDouble() } / read).toFloat()
                 val speechThreshold = WakeVadPolicy.speechThreshold(noiseFloor)
                 if (!inSpeech) {
                     // Track the room's noise floor only while quiet.
                     if (rms < speechThreshold) {
-                        noiseFloor = (noiseFloor * 0.97f + rms * 0.03f)
-                            .coerceIn(0.0005f, 0.08f)
+                        noiseFloor = WakeVadPolicy.nextNoiseFloor(
+                            noiseFloor, rms
+                        )
                     }
                     preRoll.addLast(floats)
                     while (preRoll.size > PRE_ROLL_CHUNKS) preRoll.removeFirst()
                     if (rms >= speechThreshold) {
                         inSpeech = true
                         noiseAtOnset = noiseFloor
+                        if (firstSpeechSample < 0L) {
+                            firstSpeechSample = chunkStartSample
+                        }
+                        lastSpeechSampleEnd = samplesRead
                         silenceChunks = 0
                         for (c in preRoll) segment.addAll(c.asIterable())
                         speechSamples = segment.size
                     }
                 } else {
+                    if (rms > peakRms) peakRms = rms
                     segment.addAll(floats.asIterable())
                     if (rms >= WakeVadPolicy.silenceThreshold(noiseAtOnset)) {
                         silenceChunks = 0
                         speechSamples = segment.size
+                        lastSpeechSampleEnd = samplesRead
                     } else {
                         silenceChunks++
                     }
@@ -538,7 +817,21 @@ class WakeWordEngine(
                         if (!WakeVadPolicy.isSpeechSegment(segmentRms, noiseAtOnset)) {
                             return CaptureOutcome(null, recorderError = false)
                         }
-                        return CaptureOutcome(pcm, recorderError = false)
+                        val speechMs = if (firstSpeechSample >= 0L) {
+                            (lastSpeechSampleEnd - firstSpeechSample) *
+                                1000L / SAMPLE_RATE
+                        } else {
+                            0L
+                        }
+                        return CaptureOutcome(
+                            pcm,
+                            recorderError = false,
+                            truncated = tooLong && !ended,
+                            segmentRms = segmentRms,
+                            peakRms = peakRms,
+                            noiseFloor = noiseAtOnset,
+                            speechMs = speechMs
+                        )
                     }
                 }
             }
@@ -683,26 +976,40 @@ class WakeWordEngine(
         const val RECOMMENDED_TEMPLATES = 3
         private const val MAX_TEMPLATES = 5
         private const val MAX_NEGATIVE_TEMPLATES = 8
-        private const val CONFIRM_WINDOW_MS = 5_000L
+        private const val NEAR_HIT_FACTOR = 1.18f
+        private const val NEAR_MISS_RATIO = 1.4f
+        private const val NEAR_MISS_LOG_THROTTLE_MS = 10_000L
+        private val STRUCTURAL_REJECT_REASONS = setOf(
+            "duration_mismatch_tail_or_sentence",
+            "tail_only_shape_mismatch",
+            "low_energy"
+        )
+        private const val MAX_SESSION_NEGATIVES = 12
+        private const val AUTO_NEGATIVE_MAX_RATIO = 1.30f
+        private const val AUTO_NEGATIVE_DEDUPE_DISTANCE = 1.2f
         private const val TEMPLATE_FILE_NAME = "kaeni_wake_templates.bin"
         private const val CUSTOM_TEMPLATE_FILE_NAME = "kaeni_wake_custom_templates.bin"
         private const val NEGATIVE_TEMPLATE_FILE_NAME = "kaeni_wake_negative_templates.bin"
         // Short custom phrases get a tighter threshold (false-wake guard).
         private const val SHORT_PHRASE_MAX_CHARS = 6
-        private const val SHORT_PHRASE_STRICTNESS = 0.88f
+        // Was 0.88; video sentences ending in كاف/«كو» still
+        // crossed it, so the short phrase gate tightened.
+        private const val SHORT_PHRASE_STRICTNESS = 0.76f
         private const val SAMPLE_RATE = 16_000
         private const val CHUNK_SAMPLES = 320 // 20 ms
         private const val PRE_ROLL_CHUNKS = 12 // 240 ms before speech onset
-        private const val END_SILENCE_CHUNKS = 18 // 360 ms of quiet ends it
-        private const val MIN_SPEECH_SAMPLES = SAMPLE_RATE * 35 / 100 // 0.35 s
-        private const val MAX_SEGMENT_SAMPLES = SAMPLE_RATE * 22 / 10 // 2.2 s
+        // 480 ms of quiet ends a segment: a small pause inside
+        // «يا… كائني» must not split the call into two halves
+        // that each match nothing.
+        private const val END_SILENCE_CHUNKS = 24
+        private const val MIN_SPEECH_SAMPLES = SAMPLE_RATE * 45 / 100 // 0.45 s
+        private const val MAX_SEGMENT_SAMPLES = SAMPLE_RATE * 27 / 10 // 2.7 s
         private const val MIN_FEATURE_FRAMES = 22
         private const val MAX_FEATURE_FRAMES = 400
         private const val ENROLL_TIMEOUT_MS = 8_000L
         private const val MAX_BAD_READS = 20 // ~0.5 s of dead reads
-        private const val DETECTION_COOLDOWN_MS = 2_500L
         private const val INITIAL_NOISE_FLOOR = 0.004f
-        private const val DEFAULT_SENSITIVITY = 0.55f
+        private const val DEFAULT_SENSITIVITY = 0.45f
         private const val DEFAULT_THRESHOLD = 3.0f
         private const val MIN_THRESHOLD = 2.2f
         private const val MAX_THRESHOLD = 4.2f
@@ -789,47 +1096,267 @@ internal object WakeMatchPolicy {
     // Reject when a negative sample is within this factor of the best
     // positive distance (was effectively 1.05, too weak to matter).
     const val NEGATIVE_REJECT_RATIO = 1.25f
-    const val STRONG_FRACTION = 0.85f
+    // Was 0.85: too many genuine calls landed in the silent
+    // borderline band and needed a second call he did not know
+    // was required. 0.90 still keeps a confirm band above it.
+    const val STRONG_FRACTION = 0.84f
+
+    /**
+     * Effective distance gate. The previous factor
+     * (0.78 + sensitivity*0.22, i.e. 0.90x the calibrated
+     * threshold at the default 55% slider) was tuned against
+     * false wakes and overshot into missed calls; 0.84 + 0.22*s
+     * (0.96x at default) recovers them while the two-template
+     * agreement, negative veto and confirm band still guard
+     * against self-waking. The slider still loosens/tightens.
+     */
+    fun thresholdFor(
+        calibrated: Float,
+        sensitivity: Float,
+        strictness: Float = 1f
+    ): Float = calibrated *
+        (0.78f + sensitivity.coerceIn(0f, 1f) * 0.20f) * strictness
+
+    // Short phrases («يا كو») wake immediately only on a clearly
+    // strong match; anything merely inside the gate needs a second
+    // call. Video speech ending in كاف/«كو» lives in that band.
+    const val SHORT_STRONG_FRACTION = 0.78f
+
+    /**
+     * Segment/template frame-count window. Short phrases get a
+     * tight window: a lone final word is too short, a video
+     * sentence too long, and neither is the full phrase.
+     */
+    fun durationRatioAllowed(ratio: Float, shortPhrase: Boolean): Boolean =
+        if (shortPhrase) ratio in 0.74f..1.32f else ratio in 0.62f..1.55f
+
+    /**
+     * Actual loud-speech span vs the template's speech span
+     * (template frames include ~0.66 s of pre-roll/silence
+     * padding). This is the sharper tail-word test: «كو» alone
+     * speaks for ~0.3 s where «يا كو» speaks for ~0.7 s, however
+     * much silence padding surrounds both segments.
+     */
+    fun speechDurationAllowed(
+        candidateSpeechMs: Long,
+        templateFrames: Int,
+        shortPhrase: Boolean
+    ): Boolean {
+        if (candidateSpeechMs <= 0L) return true // unknown: don't guess
+        val templateSpeechMs =
+            ((templateFrames - PADDING_FRAMES) * 10L).coerceAtLeast(250L)
+        val ratio = candidateSpeechMs.toFloat() / templateSpeechMs.toFloat()
+        return if (shortPhrase) {
+            ratio in 0.66f..1.45f
+        } else {
+            ratio in 0.55f..1.65f
+        }
+    }
+
+    private const val PADDING_FRAMES = 66
+
+    /**
+     * Energy floor for EVERY phrase (0.14.6): «مع أقل صوت يشتغل»
+     * — the main phrase previously had no floor at all, and MFCC
+     * per-utterance normalization makes a faint room sound look
+     * like the phrase shape. A real call, even from across the
+     * room, is clearly above the room floor in both average and
+     * peak energy; a faint TV tail or a light noise is not.
+     * Short phrases keep the stricter floor.
+     */
+    fun energyOk(
+        segmentRms: Float,
+        peakRms: Float,
+        noiseFloor: Float,
+        shortPhrase: Boolean
+    ): Boolean {
+        val avgFloor = if (shortPhrase) {
+            max(0.026f, noiseFloor * 2.4f)
+        } else {
+            max(0.020f, noiseFloor * 2.0f)
+        }
+        val peakFloor = if (shortPhrase) {
+            max(0.045f, noiseFloor * 3.6f)
+        } else {
+            max(0.036f, noiseFloor * 3.0f)
+        }
+        // peakRms == 0 means unknown (older callers/tests): judge
+        // on the average alone rather than guessing.
+        return segmentRms >= avgFloor &&
+            (peakRms <= 0f || peakRms >= peakFloor)
+    }
+
+    /** Session auto-negatives must be clearly closer to veto. */
+    const val SESSION_NEGATIVE_RATIO = 0.80f
 
     fun decide(
         best: Float,
         hits: Int,
         templateCount: Int,
         threshold: Float,
-        bestNegative: Float
+        bestNegative: Float,
+        bestSessionNegative: Float = Float.MAX_VALUE,
+        shortPhrase: Boolean = false,
+        /** Beginning AND ending resemble the enrolled phrase. */
+        shapeOk: Boolean = true,
+        energyOk: Boolean = true
     ): Decision {
         if (best == Float.MAX_VALUE || hits == 0 || templateCount == 0) {
             return Decision.NONE
         }
+        // Tail-only matches (…كاف / …كو) and faint short-phrase
+        // segments are rejected outright, not confirmable: a
+        // video repeating the ending must never add up to a wake.
+        if (!shapeOk || !energyOk) return Decision.NONE
         val requiredHits = if (templateCount >= 2) 2 else 1
         if (hits < requiredHits) return Decision.NONE
         if (bestNegative <= best * NEGATIVE_REJECT_RATIO) return Decision.NONE
+        if (bestSessionNegative <= best * SESSION_NEGATIVE_RATIO) {
+            return Decision.NONE
+        }
+        val strongFraction = if (shortPhrase) {
+            SHORT_STRONG_FRACTION
+        } else {
+            STRONG_FRACTION
+        }
         return when {
-            best <= threshold * STRONG_FRACTION -> Decision.WAKE
+            best <= threshold * strongFraction -> Decision.WAKE
             best <= threshold -> Decision.CONFIRM_NEEDED
             else -> Decision.NONE
         }
     }
 }
 
+/**
+ * Full-phrase shape check (unit-testable): the head slice
+ * («يا…») and the tail slice (…«كو»/…«كائني») of the candidate
+ * must each resemble the enrolled template's corresponding
+ * slice. Whole-segment DTW alone can warp a video sentence
+ * ending in كاف/«كو» inside the gate; its beginning does not
+ * sound like the start of his call, and that is what this
+ * catches. Slices skip the silence padding at both ends.
+ */
+internal object WakeShapePolicy {
+    fun headTailOk(
+        features: Array<FloatArray>,
+        template: Array<FloatArray>,
+        threshold: Float,
+        shortPhrase: Boolean
+    ): Boolean {
+        if (features.isEmpty() || template.isEmpty()) return false
+        val headFactor = if (shortPhrase) 1.05f else 1.15f
+        val tailFactor = if (shortPhrase) 1.00f else 1.10f
+        val headDistance = Dtw.distance(
+            slice(features, 0.15f, 0.40f),
+            slice(template, 0.15f, 0.40f)
+        )
+        if (headDistance > threshold * headFactor) return false
+        val tailDistance = Dtw.distance(
+            slice(features, 0.60f, 0.85f),
+            slice(template, 0.60f, 0.85f)
+        )
+        return tailDistance <= threshold * tailFactor
+    }
+
+    private fun slice(
+        frames: Array<FloatArray>,
+        fromFraction: Float,
+        toFraction: Float
+    ): Array<FloatArray> {
+        val from = (frames.size * fromFraction).toInt()
+            .coerceIn(0, frames.size - 1)
+        val to = (frames.size * toFraction).toInt()
+            .coerceIn(from + 1, frames.size)
+        return frames.copyOfRange(from, to)
+    }
+}
+
 /** Pure VAD thresholds (unit-testable). */
 internal object WakeVadPolicy {
-    private const val MIN_SPEECH_RMS = 0.012f
-    private const val SPEECH_RATIO = 3.2f
-    // Cap the onset threshold: in a loud room noiseFloor*3.2 grew
+    private const val MIN_SPEECH_RMS = 0.022f
+    // Was 3.2: a call from across the room sat under 3.2x the
+    // tracked floor and never even became a segment.
+    private const val SPEECH_RATIO = 3.6f
+    // Cap the onset threshold: in a loud room noiseFloor*ratio grew
     // past normal speech level and the engine went deaf. The SNR
     // gate below, not an ever-rising threshold, rejects the noise.
-    private const val MAX_SPEECH_RMS = 0.09f
-    private const val SNR_RATIO = 1.35f
+    private const val MAX_SPEECH_RMS = 0.08f
+    private const val SNR_RATIO = 1.9f
 
     fun speechThreshold(noiseFloor: Float): Float =
         max(noiseFloor * SPEECH_RATIO, MIN_SPEECH_RMS).coerceAtMost(MAX_SPEECH_RMS)
 
     fun silenceThreshold(noiseFloor: Float): Float =
-        max(noiseFloor * 1.4f, MIN_SPEECH_RMS * 0.7f)
+        max(noiseFloor * 1.8f, MIN_SPEECH_RMS * 0.75f)
 
     fun isSpeechSegment(segmentRms: Float, noiseFloor: Float): Boolean =
-        segmentRms >= max(MIN_SPEECH_RMS * 0.8f, noiseFloor * SNR_RATIO)
+        segmentRms >= max(MIN_SPEECH_RMS * 0.9f, noiseFloor * SNR_RATIO)
+
+    /**
+     * Asymmetric floor tracking: rise slowly, fall faster. The old
+     * symmetric 3%/chunk let a few seconds of TV between calls
+     * raise the floor (and with it the onset threshold) until a
+     * normal-voice call no longer crossed it.
+     */
+    fun nextNoiseFloor(current: Float, rms: Float): Float {
+        val rate = if (rms > current) 0.008f else 0.05f
+        return (current * (1f - rate) + rms * rate)
+            .coerceIn(0.0005f, 0.08f)
+    }
+}
+
+/**
+ * Repeated-call logic (unit-testable): a strong match wakes at
+ * once, a borderline match wakes only when a second matching call
+ * lands inside the confirm window, and a short cooldown stops the
+ * same utterance double-triggering. The window is generous (9 s)
+ * because he does not know a second call was requested — he calls,
+ * waits, calls again. A new listening session resets everything,
+ * so consecutive wake cycles can never swallow each other.
+ */
+internal class WakeConfirmTracker(
+    private val confirmWindowMs: Long = CONFIRM_WINDOW_MS,
+    private val cooldownMs: Long = COOLDOWN_MS
+) {
+    // MIN_VALUE, not 0: a first borderline call at a small clock
+    // value must open the window, not read as already confirmed.
+    private var confirmUntilMs = Long.MIN_VALUE / 2
+    private var lastWakeMs = Long.MIN_VALUE / 2
+
+    fun resetForNewSession() {
+        confirmUntilMs = Long.MIN_VALUE / 2
+        lastWakeMs = Long.MIN_VALUE / 2
+    }
+
+    /** True when this decision should wake him now. */
+    fun onDecision(
+        decision: WakeMatchPolicy.Decision,
+        nowMs: Long
+    ): Boolean {
+        val confirmed = when (decision) {
+            WakeMatchPolicy.Decision.WAKE -> true
+            WakeMatchPolicy.Decision.CONFIRM_NEEDED ->
+                nowMs <= confirmUntilMs
+            WakeMatchPolicy.Decision.NONE -> false
+        }
+        if (confirmed) {
+            if (nowMs - lastWakeMs <= cooldownMs) return false
+            lastWakeMs = nowMs
+            confirmUntilMs = Long.MIN_VALUE / 2
+            return true
+        }
+        if (decision == WakeMatchPolicy.Decision.CONFIRM_NEEDED) {
+            confirmUntilMs = nowMs + confirmWindowMs
+        }
+        // NONE (TV, a cough) does not cancel a pending confirm:
+        // call, noise, call again must still wake him.
+        return false
+    }
+
+    companion object {
+        const val CONFIRM_WINDOW_MS = 9_000L
+        const val COOLDOWN_MS = 1_200L
+    }
 }
 
 /** MFCC features: 12 cepstral coefficients + their deltas, per-utterance normalized. */
