@@ -880,11 +880,10 @@ object PhoneActionExecutor {
                 context.startActivity(launch)
                 return ActionResult.Executed("فتح $rawName")
             }
-            if (bestScore >= 100) {
-                // The exact app asked for is not installed; opening a
-                // look-alike instead would be a silent substitution.
-                return ActionResult.Failed("تطبيق «$rawName» مش مثبّت على الموبايل.")
-            }
+            // Launch intent null can mean package-visibility limits,
+            // not absence (DiDi was installed yet reported missing):
+            // fall through to the installed-apps label search, and
+            // never claim the app is not installed from this alone.
         }
 
         // Fuzzy search across all installed launchable apps:
@@ -929,12 +928,14 @@ object PhoneActionExecutor {
             }
         }
 
-        return ActionResult.Failed("ملقتش تطبيق باسم «$rawName» على الموبايل.")
+        return ActionResult.Failed("معرفتش أوصل لتطبيق «$rawName» يا صاحبي، يمكن اسمه مختلف على الموبايل. قولي اسمه زي ما هو مكتوب تحت الأيقونة.")
     }
 
     private fun normalize(text: String): String = ArabicText.normalizeName(text)
 
     private val APP_ALIASES: Map<String, String> = mapOf(
+        "ديدي" to "com.sdu.didi.psnger",
+        "didi" to "com.sdu.didi.psnger",
         "اوبر" to "com.ubercab",
         "uber" to "com.ubercab",
         "كريم" to "com.careem.acma",

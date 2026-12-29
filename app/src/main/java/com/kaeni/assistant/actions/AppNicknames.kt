@@ -93,7 +93,7 @@ object AppNicknames {
 
     private val NICKNAMES: Map<String, String> = mapOf(
         // Messaging / social
-        "واتس" to "com.whatsapp",
+        "ديدي" to "com.sdu.didi.psnger", "didi" to "com.sdu.didi.psnger", "واتس" to "com.whatsapp",
         "الواتس" to "com.whatsapp",
         "واتساب" to "com.whatsapp",
         "whatsapp" to "com.whatsapp",

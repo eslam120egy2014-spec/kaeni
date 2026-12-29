@@ -84,6 +84,7 @@
         <package android:name="com.whatsapp.w4b" />
         <package android:name="com.roborock.smart" />
         <package android:name="com.xiaomi.smarthome" />
+        <package android:name="com.sdu.didi.psnger" />
     </queries>
 
     <application

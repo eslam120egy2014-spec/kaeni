@@ -1131,6 +1131,16 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
         }
         if (powerManager.isInteractive) {
+            val keyguard = getSystemService(android.app.KeyguardManager::class.java)
+            val unlocked = keyguard?.isKeyguardLocked == false
+            val recentUse = System.currentTimeMillis() - lastInteractionTimeMs < 120_000L
+            if (unlocked && recentUse) {
+                // Active use: a borderline/false wake must not throw
+                // the face over what he is doing. Listening and the
+                // spoken reply still happen; only the launch is gated.
+                KaeniDiagnostics.log("wake_face_gated_active_use")
+                return
+            }
             try {
                 startActivity(launch)
             } catch (_: Exception) {
@@ -1352,6 +1362,8 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         afterSpeech: (() -> Unit)? = null
     ) {
         if (isDestroyed) return
+        pendingSleepRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSleepRunnable = null
         val settings = settingsRepo.settings.value
         val engine = engineOverride ?: settings.voiceEngine
         val gen = ++speechGeneration
@@ -1375,9 +1387,13 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         scheduleSpeechWatchdog(gen, text)
 
         if (engine == VoiceEngine.DEVICE) {
-            // Never silent: a downloaded Egyptian voice beats a
-            // device TTS that is not ready or has no Arabic.
-            if ((!isTtsReady || !ttsArabicAvailable) &&
+            // Never silent, and Egyptian first: a downloaded offline
+            // Egyptian voice beats a device TTS that is not ready,
+            // has no Arabic, or only has MSA (ar-SA) — MSA reading
+            // Egyptian words is exactly «العربي بايظ في النطق».
+            val deviceIsEgyptian = KaeniStateHolder.uiState.value
+                .ttsLocaleLabel.contains("مصري")
+            if ((!isTtsReady || !ttsArabicAvailable || !deviceIsEgyptian) &&
                 OfflineEgyptianVoice.isDownloaded(this)
             ) {
                 KaeniDiagnostics.log("speak_fallback_offline_voice")
@@ -4142,8 +4158,9 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         val after: (() -> Unit)? = when {
             executableAction != null && !isInstantInternal -> {
                 {
-                    if (!isDestroyed) executePendingAction(executableAction)
-                    scheduleReturnToSleep()
+                    val spokeFailure = !isDestroyed &&
+                        executePendingAction(executableAction)
+                    if (!spokeFailure) scheduleReturnToSleep()
                 }
             }
             shouldFollowUp -> {
@@ -4249,7 +4266,7 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
         return percent to charging
     }
 
-    private fun executePendingAction(action: PhoneAction) {
+    private fun executePendingAction(action: PhoneAction): Boolean {
         when (val res = PhoneActionExecutor.execute(this, action)) {
             is ActionResult.Executed -> {
                 KaeniStateHolder.update { it.copy(statusLabel = res.description) }
@@ -4277,9 +4294,15 @@ class KaeniService : Service(), TextToSpeech.OnInitListener {
                 }
                 // A failed action must be heard, not only shown: the
                 // reply already promised it in present tense.
-                if (!isDestroyed) speak(res.reason)
+                if (!isDestroyed) {
+                    speak(res.reason, afterSpeech = {
+                        if (!isDestroyed) scheduleReturnToSleep()
+                    })
+                    return true
+                }
             }
         }
+        return false
     }
 
     private fun isMicBusyForCallOrRecording(): Boolean {

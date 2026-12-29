@@ -152,4 +152,13 @@ class KaeniControlTests {
         assertFalse(AppNicknames.requiresConfirmation("ارجع"))
         assertFalse(AppNicknames.requiresConfirmation(""))
     }
+
+    @Test
+    fun didiNicknameResolvesArabicAndEnglish() {
+        // DiDi is installed on his phone; «ديدي» must resolve to its
+        // real package, never to a not-installed claim.
+        assertEquals("com.sdu.didi.psnger", AppNicknames.nicknameToPackageQuery("ديدي"))
+        assertEquals("com.sdu.didi.psnger", AppNicknames.nicknameToPackageQuery("DiDi"))
+        assertEquals("com.sdu.didi.psnger", AppNicknames.nicknameToPackageQuery("افتح ديدي"))
+    }
 }
